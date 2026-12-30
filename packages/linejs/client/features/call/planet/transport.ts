@@ -166,6 +166,13 @@ export interface PlanetTransportOpts {
 	 * send ue_type only (legacy shape).
 	 */
 	displayName?: string;
+	/**
+	 * Send the legacy pinhole probe burst (16 probes + report) after
+	 * joining a group call. The native client sends no probes in the
+	 * group join sequence, so this defaults to false; 1:1 calls keep
+	 * their probes either way.
+	 */
+	groupPinholeProbes?: boolean;
 	rtpTimestampStep?: number;
 	preferIpv6?: boolean;
 	/** @deprecated Ignored: registration requires the final relay answer. */
@@ -2215,9 +2222,9 @@ export class PlanetTransport implements CallTransport {
 			oCapas: [],
 			features: [],
 		});
-		await this.#sendPinholeProbes();
+		if (this.#opts.groupPinholeProbes) await this.#sendPinholeProbes();
 		await this.#sendKeepalive();
-		this.#startKeepalive(participateRsp.aliveRptInterval);
+		this.#startKeepalive(participateRsp.aliveRptInterval, true);
 		if (mediaReady) this.#startGroupRtcpFeedback();
 		return {
 			plaintext: reply.plaintext,
@@ -2727,12 +2734,20 @@ export class PlanetTransport implements CallTransport {
 		);
 	}
 
-	#startKeepalive(aliveRptIntervalSec: number | undefined) {
+	#startKeepalive(aliveRptIntervalSec: number | undefined, group = false) {
 		this.#clearKeepalive();
 		const configured = this.#opts.keepaliveIntervalMs;
+		// Native group calls re-send the SC keepalive every ~10 s even
+		// when the participate response carries no alive interval.
 		const intervalMs =
 			configured ??
-			(aliveRptIntervalSec && aliveRptIntervalSec > 0 ? aliveRptIntervalSec * 1000 : undefined);
+			(group
+				? aliveRptIntervalSec && aliveRptIntervalSec > 0
+					? Math.min(aliveRptIntervalSec * 1000, 10_000)
+					: 10_000
+				: aliveRptIntervalSec && aliveRptIntervalSec > 0
+					? aliveRptIntervalSec * 1000
+					: undefined);
 		if (this.#closed || !intervalMs || intervalMs <= 0) return;
 		const delayMs = Math.max(10, Math.floor(intervalMs));
 		const tick = () => {
