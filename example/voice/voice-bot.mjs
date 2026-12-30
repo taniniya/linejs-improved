@@ -70,10 +70,14 @@ async function listSpeakers() {
   const data = await res.json();
   const flat = [];
   for (const sp of data) {
-    for (const st of sp.styles || []) {
-      if (st.type && !st.type.includes("talk")) continue;
-      flat.push({ id: st.id, name: `${sp.name}（${st.name}）` });
-    }
+    // /set 一覧はノーマル系のみ（多すぎるため）。ノーマルが無い話者は先頭のtalkスタイル
+    const talk = (sp.styles || []).filter((st) => !st.type || st.type.includes("talk"));
+    const st = talk.find((t) => t.name === "ノーマル") || talk[0];
+    if (!st) continue;
+    flat.push({
+      id: st.id,
+      name: st.name === "ノーマル" ? sp.name : `${sp.name}（${st.name}）`,
+    });
   }
   speakerCache = flat;
   return flat;
@@ -270,7 +274,7 @@ async function handleSet(chatMid, userMid) {
     `${i + 1}. ${s.name}${s.id === current.id ? " ← 現在" : ""}`);
   const header =
     `VOICEVOX話者一覧（全${speakers.length}件）\n` +
-    `現在の選択: ${current.name}\n` +
+    `現在の選択: ${current.name}${speakers.some((sp) => sp.id === current.id) ? "" : "（一覧外のスタイル、そのまま使えます）"}\n` +
     `この一覧のメッセージに返信で番号を打つと切り替わります（/set 番号 でも可）\n`;
   const CHUNK = 64;
   for (let i = 0; i < lines.length; i += CHUNK) {
