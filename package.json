@@ -1,5 +1,6 @@
 {
 	"name": "linejs-monorepo",
+	"description": "Improved fork of LINEJS (evex-dev/linejs): group-call audio sending that reaches the official app, Opus AUDIO playback quality, E2EE key-backup investigation",
 	"private": true,
 	"type": "module",
 	"scripts": {

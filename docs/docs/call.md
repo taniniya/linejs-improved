@@ -831,12 +831,14 @@ implemented until the payload format is recovered (native plaintext
 from an own-device capture, or FEC encoder analysis). The shape
 verifier reports it as a known gap rather than a failure.
 
-::: warning Listening not yet verified
+::: tip Listening verified (2026-12-30)
 The native-shape group-call adjustments in this fork (periodic RTCP
 feedback, dynamic ALI extension, `display_name`, probe/keepalive
-shape) are verified offline against the observed native packet shape
-only. Whether a peer in the official app hears the audio still needs
-a live listening check.
+shape) were verified live on 2026-12-30: a peer in the official app
+heard the group-call audio sent by this fork, and playback quality
+improved audibly after switching the Opus encoder application to
+AUDIO. Which single patch is decisive has not been isolated; the
+combination is what was verified.
 :::
 
 Group-call URL and membership APIs are also available:
