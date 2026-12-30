@@ -41,4 +41,40 @@ export class E2EEKeyBackupService implements BaseService {
 			this.requestPath,
 		);
 	}
+
+	async createE2EEKeyBackupEnforced(
+		...param: Parameters<typeof LINEStruct.createE2EEKeyBackupEnforced_args>
+	): Promise<LINETypes.createE2EEKeyBackupEnforced_result["success"]> {
+		return await this.client.request.request(
+			LINEStruct.createE2EEKeyBackupEnforced_args(...param),
+			"createE2EEKeyBackupEnforced",
+			this.protocolType,
+			true,
+			this.requestPath,
+		);
+	}
+
+	async restoreE2EEKeyBackup(
+		...param: Parameters<typeof LINEStruct.restoreE2EEKeyBackup_args>
+	): Promise<LINETypes.restoreE2EEKeyBackup_result["success"]> {
+		return await this.client.request.request(
+			LINEStruct.restoreE2EEKeyBackup_args(...param),
+			"restoreE2EEKeyBackup",
+			this.protocolType,
+			true,
+			this.requestPath,
+		);
+	}
+
+	async deleteE2EEKeyBackup(
+		...param: Parameters<typeof LINEStruct.deleteE2EEKeyBackup_args>
+	): Promise<LINETypes.deleteE2EEKeyBackup_result["success"]> {
+		return await this.client.request.request(
+			LINEStruct.deleteE2EEKeyBackup_args(...param),
+			"deleteE2EEKeyBackup",
+			this.protocolType,
+			true,
+			this.requestPath,
+		);
+	}
 }

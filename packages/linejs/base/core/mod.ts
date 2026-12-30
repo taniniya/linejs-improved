@@ -16,6 +16,8 @@ import {
 	CallService,
 	ChannelService,
 	LiffService,
+	E2EEKeyBackupService,
+	LifetimeKeyBackupService,
 	MoaService,
 	RelationService,
 	SquareLiveTalkService,
@@ -27,7 +29,7 @@ import { Login } from "../login/mod.ts";
 import { Thrift } from "../thrift/mod.ts";
 import { RequestClient } from "../request/mod.ts";
 import type { AuthTokenInput } from "../request/auth_token.ts";
-import { E2EE } from "../e2ee/mod.ts";
+import { E2EE, type E2EEKeyBackupConfig } from "../e2ee/mod.ts";
 import { createNodeFetch } from "./node_fetch.ts";
 import { LineObs } from "../obs/mod.ts";
 import { Timeline } from "../timeline/mod.ts";
@@ -51,6 +53,7 @@ export interface LoginOption {
 }
 
 export interface ClientInit {
+	e2eeKeyBackup?: E2EEKeyBackupConfig;
 	/**
 	 * version which LINE App to emulating
 	 */
@@ -118,6 +121,8 @@ export class BaseClient extends TypedEventEmitter<ClientEvents> {
 	readonly request: RequestClient;
 	readonly storage: BaseStorage;
 	readonly e2ee: E2EE;
+	readonly e2eeKeyBackup: E2EEKeyBackupService;
+	readonly lifetimeKeyBackup: LifetimeKeyBackupService;
 	readonly obs: LineObs;
 	readonly timeline: Timeline;
 	readonly poll: Polling;
@@ -193,7 +198,9 @@ export class BaseClient extends TypedEventEmitter<ClientEvents> {
 		this.loginProcess = new Login(this);
 		this.thrift = new Thrift();
 		this.thrift.def = def;
-		this.e2ee = new E2EE(this);
+		this.e2ee = new E2EE(this, init.e2eeKeyBackup);
+		this.e2eeKeyBackup = new E2EEKeyBackupService(this);
+		this.lifetimeKeyBackup = new LifetimeKeyBackupService(this);
 		this.obs = new LineObs(this);
 		this.timeline = new Timeline(this);
 		this.poll = new Polling(this);

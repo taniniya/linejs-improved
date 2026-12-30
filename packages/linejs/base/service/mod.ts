@@ -9,6 +9,7 @@ export { ChatAppService } from "./chatapp/mod.ts";
 export { CoinService } from "./coin/mod.ts";
 export { DeviceAttestationService } from "./deviceattestation/mod.ts";
 export { E2EEKeyBackupService } from "./e2eekeybackup/mod.ts";
+export { LifetimeKeyBackupService } from "./lifetimekeybackup/mod.ts";
 export { HomeSafetyCheckService } from "./homesafetycheck/mod.ts";
 export { LiffService } from "./liff/mod.ts";
 export { MoaService } from "./moa/mod.ts";

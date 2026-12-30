@@ -10,6 +10,38 @@ import { ContentType } from "../thrift/readwrite/struct.ts";
 import CryptoJS from "crypto-js";
 import { gcmsiv } from "@noble/ciphers/aes.js";
 import type { LooseType } from "../types.ts";
+import { createV1KeyBackup } from "./key_backup.ts";
+
+export * from "./key_backup.ts";
+
+/**
+ * Opt-in E2EE backup setup. Registration overwrites the account's existing backup,
+ * and the PIN must be the existing backup PIN. Supply trusted SGX keys or certificates;
+ * certificate chain verification is the caller's job. Official-app restore remains unverified.
+ * A Lifetime master key is caller-supplied only: inventing or replacing one can desync
+ * the Lifetime backup.
+ */
+export interface E2EEKeyBackupConfig {
+	pin?: string;
+	sgxPublicKeys?: readonly (Buffer | Uint8Array | string | crypto.KeyObject)[];
+	masterKey?: { timestamp: number; key: Uint8Array };
+	autoRegisterAfterGroupKeyCreation?: boolean;
+	onError?: (error: unknown) => void | Promise<void>;
+}
+export interface RegisterE2EEKeyBackupOptions {
+	pin?: string;
+	sgxPublicKeys?: readonly (Buffer | Uint8Array | string | crypto.KeyObject)[];
+	masterKey?: { timestamp: number; key: Uint8Array };
+	timestamp?: number;
+	reason?: LINETypes.Pb1_A3;
+}
+export interface E2EEKeyBackupStatus {
+	missingKeyIds: number[];
+	hasHeaderHash: boolean;
+	hasPayloadHash: boolean;
+	startTimeMillis: number | bigint;
+	endTimeMillis: number | bigint;
+}
 
 interface GroupKey {
 	privKey: string;
@@ -126,9 +158,86 @@ export function x25519Unclamped(privateKey: Uint8Array, publicKey: Uint8Array): 
 
 export class E2EE {
 	readonly client: BaseClient;
+	private readonly keyBackupConfig?: E2EEKeyBackupConfig;
 	private loginKey?: { keyId: number | string; privKey: Buffer };
-	constructor(client: BaseClient) {
+	constructor(client: BaseClient, keyBackupConfig?: E2EEKeyBackupConfig) {
 		this.client = client;
+		this.keyBackupConfig = keyBackupConfig;
+	}
+
+	/**
+	 * Creates and uploads a complete V1 backup for every server registered self key.
+	 * The supplied PIN must be the account's existing backup PIN/passcode. This
+	 * overwrites the account backup; certificate chain trust is the caller's job.
+	 * Official-app restore verification is still required. Auto registration is
+	 * opt-in because it replaces the account's existing backup after group-key creation.
+	 * If any registered private key is unavailable or malformed, the upload is refused.
+	 */
+	public async registerE2EEKeyBackup(options: RegisterE2EEKeyBackupOptions = {}) {
+		const mid = this.client.profile?.mid;
+		if (!mid) throw new Error("E2EE key backup requires a logged-in profile mid");
+		const pin = options.pin ?? this.keyBackupConfig?.pin;
+		if (!pin) throw new Error("E2EE key backup requires the account's existing backup PIN/passcode");
+		const sgxPublicKeys = options.sgxPublicKeys ?? this.keyBackupConfig?.sgxPublicKeys;
+		if (!sgxPublicKeys?.length) throw new Error("E2EE key backup requires at least one trusted SGX public key");
+		const registered = await this.client.talk.getE2EEPublicKeys();
+		if (!registered.length) throw new Error("No server-registered self E2EE keys were returned");
+		const entries: import("./key_backup.ts").BackupEntry[] = [];
+		const keyIds: number[] = [];
+		let masterKeyCopy: Buffer | undefined;
+		let seed: Buffer | undefined;
+		try {
+			for (const row of registered) {
+				const raw = row as unknown as { keyId?: number; keyData?: string | Buffer; 2?: number; 4?: string | Buffer };
+				const keyId = raw.keyId ?? raw[2];
+				if (keyId === undefined) throw new Error("A server-registered E2EE key has no keyId");
+				if (keyIds.includes(keyId)) throw new Error(`Duplicate server-registered E2EE keyId ${keyId}`);
+				keyIds.push(keyId);
+				const keyData = raw.keyData ?? raw[4];
+				if (keyData === undefined || keyData === null) throw new Error(`Server-registered E2EE key ${keyId} has no keyData`);
+				const registeredPublicKey = Buffer.isBuffer(keyData) ? Buffer.from(keyData) : Buffer.from(keyData, "binary");
+				if (registeredPublicKey.length !== 32) throw new Error(`Server-registered E2EE key ${keyId} keyData is not 32 bytes`);
+				const stored = await this.getE2EESelfKeyDataByKeyId(keyId);
+				if (typeof stored?.privKey !== "string") throw new Error(`Private key for registered E2EE key ${keyId} is missing or invalid`);
+				const privateKey = Buffer.from(stored.privKey, "base64");
+				entries.push({ metadata: [1, keyId], value: privateKey });
+				if (privateKey.length !== 32) throw new Error(`Private key for registered E2EE key ${keyId} is not 32 bytes`);
+				if (!this.verifyE2EEKeyPair(privateKey, registeredPublicKey)) throw new Error(`Private key for registered E2EE key ${keyId} does not match the server`);
+			}
+			entries.push({ metadata: [2], value: pin });
+			const timestamp = options.timestamp ?? Date.now();
+			const masterKey = options.masterKey ?? this.keyBackupConfig?.masterKey;
+			if (masterKey) {
+				if (masterKey.key.length !== 16) throw new Error("E2EE backup master key must be 16 bytes");
+				masterKeyCopy = Buffer.from(masterKey.key);
+				entries.push({ metadata: [3, masterKey.timestamp], value: masterKeyCopy });
+			}
+			const blob = await createV1KeyBackup({ mid, pin, timestamp, entries, sgxPublicKeys });
+			seed = blob.seed;
+			await this.client.e2eeKeyBackup.createE2EEKeyBackupEnforced({
+				request: {
+					blobHeader: blob.header as unknown as string,
+					blobPayload: blob.payload as unknown as string,
+					reason: options.reason ?? 1,
+				},
+			});
+			try {
+				await this.client.storage.set("e2eeKeyBackup:registration", JSON.stringify({ headerHash: blob.headerHash.toString("hex"), payloadHash: blob.payloadHash.toString("hex"), timestamp, keyIds }));
+			} catch (error) {
+				this.e2eeLog("E2EE key backup uploaded, but registration metadata could not be stored", { failed: true });
+			}
+			return { headerHash: blob.headerHash, payloadHash: blob.payloadHash, keyIds, timestamp };
+		} finally {
+			seed?.fill(0);
+			masterKeyCopy?.fill(0);
+			for (const entry of entries) if (entry.value instanceof Uint8Array) entry.value.fill(0);
+		}
+	}
+
+	/** Returns backup presence and missing registered key IDs without exposing stored hashes. */
+	public async getE2EEKeyBackupStatus(): Promise<E2EEKeyBackupStatus> {
+		const info = await this.client.e2eeKeyBackup.getE2EEKeyBackupInfo();
+		return { missingKeyIds: info.missingKeyIds ?? [], hasHeaderHash: Boolean(info.blobHeaderHash), hasPayloadHash: Boolean(info.blobPayloadHash), startTimeMillis: info.startTimeMillis, endTimeMillis: info.endTimeMillis };
 	}
 	public verifyE2EEKeyPair(privKey: Buffer, registeredPubKey: Buffer): boolean {
 		const derivedPub = nacl.scalarMult.base(new Uint8Array(privKey));
@@ -420,13 +529,23 @@ export class E2EE {
 				encryptedSharedKeys.push(encryptedSharedKey);
 			}
 		}
-		return this.client.talk.registerE2EEGroupKey({
+		const result = await this.client.talk.registerE2EEGroupKey({
 			keyVersion: 1,
 			chatMid,
 			keyIds,
 			members,
 			encryptedSharedKeys,
 		});
+		if (this.keyBackupConfig?.autoRegisterAfterGroupKeyCreation) {
+			try {
+				await this.registerE2EEKeyBackup();
+			} catch (error) {
+				const safe = error instanceof Error ? { name: error.name, message: error.message } : { name: "Error", message: String(error) };
+				this.e2eeLog("autoE2EEKeyBackupFailed", safe);
+				try { await this.keyBackupConfig.onError?.(error); } catch (callbackError) { this.e2eeLog("autoE2EEKeyBackupOnErrorFailed", callbackError instanceof Error ? { name: callbackError.name, message: callbackError.message } : { name: "Error", message: String(callbackError) }); }
+			}
+		}
+		return result;
 	}
 	public generateSharedSecret(privateKey: Buffer, publicKey: Buffer): Uint8Array {
 		this.e2eeLog("generateSharedSecretKeyInfo", {

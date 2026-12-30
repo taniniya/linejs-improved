@@ -9,8 +9,10 @@ import { BaseClient } from "../base/mod.ts";
 import type { BaseStorage } from "../base/storage/mod.ts";
 import { type AuthTokenInput, parseAuthTokenInput } from "../base/request/auth_token.ts";
 import { Client } from "./client.ts";
+import type { E2EEKeyBackupConfig } from "../base/e2ee/mod.ts";
 
 export interface InitOptions {
+	e2eeKeyBackup?: E2EEKeyBackupConfig;
 	/**
 	 * version which LINE App to emulating
 	 */
@@ -56,6 +58,7 @@ const createBaseClient = (init: InitOptions) =>
 		endpoint: init.endpoint,
 		storage: init.storage,
 		legy: init.legy,
+		e2eeKeyBackup: init.e2eeKeyBackup,
 	});
 
 export interface WithQROptions {
