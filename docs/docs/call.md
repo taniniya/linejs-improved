@@ -793,6 +793,37 @@ EAS2 output must be depacketized before a stock Opus decoder can consume it:
 remove the native prefix and, for CELT, the activity bitmap. The ordinary codec,
 `CallSession`, and 1:1 packet semantics are unchanged.
 
+### Recommended group-call conditions
+
+Group sending was observed silent from `DESKTOPWIN` and
+`ANDROIDSECONDARY` sessions even with the packetization above, so use
+the documented example conditions exactly before debugging anything
+else:
+
+| Setting | Use this |
+| --- | --- |
+| Device | `ANDROID` (primary token; the example defaults to `ANDROID` with a token, `ANDROIDSECONDARY` with QR) |
+| Media key mode | `audio-secret-sender` |
+| Payload | `packetizeNativeGroupOpusPairs()` over prefix-`00` 20 ms frames |
+| RTP timestamp step | `1920` with 40 ms pacing |
+
+`scripts/verify-group-call-shape.ts` generates the outbound packet
+sequence under these conditions against a synthetic relay (no network
+or account) and compares it with the native-app wire shape: RTCP
+feedback period/sender SSRC, ALI extension values, participate
+`display_name`, probe/keepalive shape, and the PT127 FEC companion
+stream (a known gap; see the script header). Run it with
+`pnpm exec tsx scripts/verify-group-call-shape.ts --strict` after
+changing group-call media code.
+
+::: warning Listening not yet verified
+The native-shape group-call adjustments in this fork (periodic RTCP
+feedback, dynamic ALI extension, `display_name`, probe/keepalive
+shape) are verified offline against the observed native packet shape
+only. Whether a peer in the official app hears the audio still needs
+a live listening check.
+:::
+
 Group-call URL and membership APIs are also available:
 
 ```ts
