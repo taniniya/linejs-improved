@@ -140,6 +140,7 @@ async function callGroupAndPlay(chatMid: string): Promise<void> {
 		timeoutMs,
 		mediaKeyMode: groupMediaKeyMode,
 		deviceInfo,
+		displayName: client.base.profile?.displayName,
 	});
 
 	try {

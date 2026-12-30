@@ -13,6 +13,7 @@ import {
 	decodeMcDataRsp,
 	decodeNativeSetupOffer,
 	decodePlanetMsg,
+	decodePlanetUeExtraInfo,
 	decodeVarint,
 	encodeVarint,
 	MC_MSG,
@@ -37,6 +38,7 @@ import {
 	packPlanetMsg,
 	packPlanetMsgHdr,
 	packPlanetScMsgKaReq,
+	packPlanetUeExtraInfo,
 	packPlanetUeInfo,
 	packPlanetUserAgent,
 	packStrmSpec,
@@ -320,6 +322,21 @@ test("packCcParticipateReq emits native group join field order", () => {
 	assert.deepEqual(
 		new TextDecoder().decode(fields.find((f) => f.tag === 13)!.value as Uint8Array),
 		"groupcall.audio",
+	);
+});
+
+test("packPlanetUeExtraInfo carries ue_type and display_name", () => {
+	const wire = packPlanetUeExtraInfo({ ueType: 1, displayName: "Verify Bot" });
+	assert.deepEqual(decodePlanetUeExtraInfo(wire), {
+		ueType: 1,
+		displayName: "Verify Bot",
+		localIp: undefined,
+		deviceInfo: undefined,
+	});
+	// Legacy shape without a name is ue_type only.
+	assert.deepEqual(
+		[...packPlanetUeExtraInfo({ ueType: 1 })],
+		[0x08, 0x01],
 	);
 });
 

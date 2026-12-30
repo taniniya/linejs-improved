@@ -739,6 +739,7 @@ const route = await client.call.acquireGroupRoute({
 const transport = new PlanetTransport({
 	localMid,
 	mediaKeyMode: "audio-secret-sender",
+	displayName: client.base.profile?.displayName,
 });
 
 await transport.connect({ route });

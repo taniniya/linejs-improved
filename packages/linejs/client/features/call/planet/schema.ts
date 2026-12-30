@@ -947,6 +947,37 @@ export function packPlanetUeInfo(info: PlanetUeInfo): Uint8Array {
 	return finalize(b);
 }
 
+export interface PlanetUeExtraInfo {
+	/** 1=ANDROID, 2=IOS, 3=LINUX, 4=DESKTOPMAC, 5=DESKTOPWIN, 6=BROWSER. */
+	ueType?: number;
+	displayName?: string;
+	localIp?: string;
+	deviceInfo?: string;
+}
+
+/**
+ * planet_ue_extra_info (participate tag 53). The native client always
+ * carries display_name here; linejs previously sent ue_type only.
+ */
+export function packPlanetUeExtraInfo(info: PlanetUeExtraInfo): Uint8Array {
+	const b: Buf = { bytes: [] };
+	if (info.ueType !== undefined) emitEnum(b, 1, info.ueType);
+	if (info.displayName) emitString(b, 2, info.displayName);
+	if (info.localIp) emitString(b, 3, info.localIp);
+	if (info.deviceInfo) emitString(b, 4, info.deviceInfo);
+	return finalize(b);
+}
+
+export function decodePlanetUeExtraInfo(bytes: Uint8Array): PlanetUeExtraInfo {
+	const fields = decodeFields(bytes);
+	return {
+		ueType: asNumberField(fields, 1),
+		displayName: asStringField(fields, 2),
+		localIp: asStringField(fields, 3),
+		deviceInfo: asStringField(fields, 4),
+	};
+}
+
 export function wrapMcMsg(oneofTag: number, packedInner: Uint8Array): Uint8Array {
 	const b: Buf = { bytes: [] };
 	emitMessage(b, oneofTag, packedInner);

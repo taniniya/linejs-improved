@@ -89,6 +89,7 @@ import {
 	packPlanetMsg,
 	packPlanetScMsgKaReq,
 	packPlanetUeInfo,
+	packPlanetUeExtraInfo,
 	packPlanetUserAgent,
 	packStrmSpec,
 	type PlanetAddr,
@@ -159,6 +160,12 @@ export interface PlanetTransportOpts {
 	 * default; listening is not yet verified.
 	 */
 	groupAudioLevelExtension?: boolean;
+	/**
+	 * Local display name sent as ue_extra_info.display_name in the
+	 * group participate request, as the native client does. Omit to
+	 * send ue_type only (legacy shape).
+	 */
+	displayName?: string;
 	rtpTimestampStep?: number;
 	preferIpv6?: boolean;
 	/** @deprecated Ignored: registration requires the final relay answer. */
@@ -2019,7 +2026,10 @@ export class PlanetTransport implements CallTransport {
 			maxChanCnt: 30,
 			unavailToSec: 0,
 			pdtpOndemandStreams: [concatBytes([packVarintField(1, 4), packVarintField(2, 2)])],
-			ueExtraInfo: packVarintField(1, 1),
+			ueExtraInfo: packPlanetUeExtraInfo({
+				ueType: 1,
+				displayName: this.#opts.displayName,
+			}),
 			pathCheck: false,
 		};
 		const participateBytes = packCcParticipateReq(participate);

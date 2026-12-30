@@ -25,6 +25,7 @@ import {
 	decodeMcDataReq,
 	decodeMcDataRsp,
 	decodeNativeSetupOffer,
+	decodePlanetUeExtraInfo,
 	decodePlanetMsg,
 	encodeVarint,
 	MC_MSG,
@@ -327,6 +328,7 @@ function groupRelay(
 ) {
 	const peer = generateEphemeralKeypair();
 	const registrations: ReturnType<typeof decodePlanetMsg>[] = [];
+	const participateBodies: Uint8Array[] = [];
 	const media: Uint8Array[] = [];
 	let receiveKeys: TransportKeys;
 	const transport = new PlanetTransport({
@@ -338,6 +340,7 @@ function groupRelay(
 			if (endpoint.bootstrap) {
 				const request = decodePlanetMsg(endpoint.plaintext);
 				assert.deepEqual(request.cc?.bodyTag, CC_MSG.PARTICIPATE_REQ);
+				participateBodies.push(request.cc!.bodyBytes!);
 				const clientPub = extractBootstrapClientPub(wire);
 				const label = extractBootstrapClientLabel(wire);
 				const seed = extractBootstrapClientSeed(wire);
@@ -398,7 +401,7 @@ function groupRelay(
 		...baseRoute,
 		token: "synthetic-group-token",
 	} as unknown as CallRouteLike;
-	return { transport, route, registrations, media };
+	return { transport, route, registrations, media, participateBodies };
 }
 
 test("group final answer binds registration and AUDIO/DATA wire SSRCs", async () => {
@@ -587,6 +590,26 @@ test("group ALI extension builder maps levels and payload-size fallback", () => 
 	assert.deepEqual(loud.extension[3], 0x68);
 	const quiet = buildGroupAudioRtpExtension({ payloadBytes: 33 });
 	assert.deepEqual(quiet.active, false);
+});
+
+test("group participate carries ue_extra_info display_name", async () => {
+	const relay = groupRelay(
+		concatBytes([groupField(1, 0), groupField(6, groupAnswer()), groupField(7, 88)]),
+		false,
+		{ displayName: "Verify Bot", groupRtcpFeedback: false },
+	);
+	try {
+		await relay.transport.connect({ route: relay.route });
+		await relay.transport.joinGroupDetailed({ roomId: "c-room" });
+		assert.deepEqual(relay.participateBodies.length, 1);
+		const ue = decodeFields(relay.participateBodies[0]).find((f) => f.tag === 53)
+			?.value;
+		assert.isOk(ue instanceof Uint8Array);
+		assert.deepEqual(decodePlanetUeExtraInfo(ue).ueType, 1);
+		assert.deepEqual(decodePlanetUeExtraInfo(ue).displayName, "Verify Bot");
+	} finally {
+		await relay.transport.close();
+	}
 });
 
 const answer = groupField(6, groupAnswer());
