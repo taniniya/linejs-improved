@@ -325,6 +325,23 @@ test("packCcParticipateReq emits native group join field order", () => {
 	);
 });
 
+test("group participate offer already advertises the PT127 FEC record", () => {
+	const offer = packNativeGroupParticipateOffer({
+		mediaSecret: new Uint8Array(30).fill(7),
+	});
+	const sessions = decodeFields(offer).filter((f) => f.tag === 1);
+	const audio = sessions[0].value as Uint8Array;
+	const fec = decodeFields(audio).find((f) => f.tag === 3)?.value;
+	assert.isOk(fec instanceof Uint8Array);
+	const fecFields = decodeFields(fec);
+	// huygens_strm_fec: 1 payload, 2 rtp, 11 local_srcid, 61 remote_srcid.
+	assert.deepEqual(
+		fecFields.map((f) => f.tag),
+		[1, 2, 11, 61],
+	);
+	assert.deepEqual(Number(fecFields[0].value), 127);
+});
+
 test("packPlanetUeExtraInfo carries ue_type and display_name", () => {
 	const wire = packPlanetUeExtraInfo({ ueType: 1, displayName: "Verify Bot" });
 	assert.deepEqual(decodePlanetUeExtraInfo(wire), {

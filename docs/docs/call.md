@@ -817,6 +817,20 @@ stream (a known gap; see the script header). Run it with
 `pnpm exec tsx scripts/verify-group-call-shape.ts --strict` after
 changing group-call media code.
 
+### PT127 FEC companion stream (known gap)
+
+The native client sends a PT127 stream alongside PT120 audio (same
+SSRC, no RTP extension, roughly one packet per audio packet). The
+participate offer already advertises the FEC record
+(`huygens_strm_fec`: payload 127 with local/remote source IDs), but
+the PT127 payload construction is not yet determined: captures only
+show SRTP-encrypted bytes, and neither the redundancy scheme nor its
+header layout is known. Sending invented PT127 payloads would risk
+the mixer rejecting the stream, so this is deliberately not
+implemented until the payload format is recovered (native plaintext
+from an own-device capture, or FEC encoder analysis). The shape
+verifier reports it as a known gap rather than a failure.
+
 ::: warning Listening not yet verified
 The native-shape group-call adjustments in this fork (periodic RTCP
 feedback, dynamic ALI extension, `display_name`, probe/keepalive
