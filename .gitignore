@@ -16,3 +16,5 @@ decompiled/
 *.apk
 *.apkm
 scripts/__pycache__/
+voice-settings.json
+voice-bot.log

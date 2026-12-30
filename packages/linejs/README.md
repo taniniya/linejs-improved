@@ -116,6 +116,12 @@ LINE_DEVICE=ANDROID \
 node example/call/call_on_command.ts ./voice.wav
 ```
 
+### /voice 読み上げBot（試験機能）
+
+VOICEVOXの声をグループ通話で読み上げる試験用Botが `example/voice/` にあります。
+`/voice <テキスト>` で読み上げ、`/set` で話者一覧を出して返信の番号で切り替えられます。
+詳細は [example/voice/README.md](example/voice/README.md) を参照してください。
+
 ### 通話まわりの条件（重要）
 
 条件を外すと「接続はできるのに相手に無音」になりやすいので、まずこの表どおりに
