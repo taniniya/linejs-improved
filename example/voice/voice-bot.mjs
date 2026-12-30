@@ -155,8 +155,9 @@ async function pcmToGroupPackets(pcm) {
 }
 
 // ---- 録音 ----
-// 受信payloadは [prefix 1B][Opus]。公式アプリからは20ms単フレームで届く
-// (実測: prefix 0x90, TOC config15)。EAS2ペア形式で来た場合はSADを除いて
+// 受信payloadは [prefix 1B][Opus]。公式アプリからはEAS2ペア形式
+// [prefix][TOC 0x7b=config15 code3][0x82/0x02][40ms分] で届く
+// (実測: PT120, ts step 1920)。config>=16 の場合はSADを除いて
 // 標準code-3パケットに戻す。
 function depacketize(payload) {
   const p = Buffer.from(payload);
@@ -183,6 +184,11 @@ class Recorder {
     this.decoded = 0;
     this.errors = 0;
     this.pts = {};
+    this.frameLens = {};
+    this.tsDeltas = {};
+    this.seqDeltas = {};
+    this.heads = {};
+    this.dump = [];
   }
   async init() {
     codecs ??= await opusCodecFactory();
@@ -190,6 +196,16 @@ class Recorder {
   push(media) {
     this.packets++;
     this.pts[media.payloadType] = (this.pts[media.payloadType] || 0) + 1;
+    const head = [...Buffer.from(media.payload).subarray(0, 3)]
+      .map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    this.heads[head] = (this.heads[head] || 0) + 1;
+    if (process.env.RECORD_DUMP) {
+      this.dump.push({
+        atMs: Date.now() - this.startedAt, pt: media.payloadType,
+        seq: media.seq, ts: media.timestamp, ssrc: media.ssrc,
+        payload: Buffer.from(media.payload).toString("base64"),
+      });
+    }
     const opus = depacketize(media.payload);
     if (!opus) { this.errors++; return; }
     let st = this.ssrcs.get(media.ssrc);
@@ -202,6 +218,14 @@ class Recorder {
       };
       this.ssrcs.set(media.ssrc, st);
     }
+    if (st.lastTs !== undefined) {
+      const d = (media.timestamp - st.lastTs) | 0;
+      this.tsDeltas[d] = (this.tsDeltas[d] || 0) + 1;
+      const ds = (media.seq - st.lastSeq) & 0xffff;
+      this.seqDeltas[ds] = (this.seqDeltas[ds] || 0) + 1;
+    }
+    st.lastTs = media.timestamp;
+    st.lastSeq = media.seq;
     let frame;
     try {
       frame = st.dec.decode(opus);
@@ -214,6 +238,8 @@ class Recorder {
     const delta = (media.timestamp - st.firstTs) | 0;
     const pos = st.basePos + delta;
     if (pos < 0 || pos > (RECORD_MAX_MS / 1000) * 48000) return;
+    this.frameLens[frame.samples.length] =
+      (this.frameLens[frame.samples.length] || 0) + 1;
     this.frames.push({ pos, samples: Int16Array.from(frame.samples) });
     this.decoded++;
   }
@@ -229,11 +255,31 @@ class Recorder {
       for (let i = 0; i < n; i++) mix[f.pos + i] += f.samples[i];
     }
     const pcm = new Int16Array(total);
-    let peak = 0;
+    let peak = 0, clip = 0, sumSq = 0, zc = 0;
     for (let i = 0; i < total; i++) {
       const v = Math.max(-32768, Math.min(32767, Math.round(mix[i])));
       pcm[i] = v;
       if (Math.abs(v) > peak) peak = Math.abs(v);
+      if (Math.abs(mix[i]) > 32767) clip++;
+      sumSq += v * v;
+      if (i && (v >= 0) !== (pcm[i - 1] >= 0)) zc++;
+    }
+    // 同一SSRC内でフレームが重なっていないか (整列バグ検出)
+    let overlap = 0;
+    const sorted = [...this.frames].sort((a, b) => a.pos - b.pos);
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i].pos < sorted[i - 1].pos + sorted[i - 1].samples.length) overlap++;
+    }
+    this.diag = {
+      frameLens: this.frameLens, tsDeltas: this.tsDeltas,
+      seqDeltas: this.seqDeltas, heads: this.heads,
+      overlap, clip, rms: Math.round(Math.sqrt(sumSq / Math.max(total, 1))),
+      zcPerSec: Math.round(zc / Math.max(total / 48000, 0.01)),
+    };
+    if (process.env.RECORD_DUMP && this.dump.length) {
+      const dumpPath = path.join(process.env.HOME, "linejs-improved/record-dump.jsonl");
+      fs.writeFileSync(dumpPath,
+        this.dump.map((d) => JSON.stringify(d)).join("\n") + "\n", { mode: 0o600 });
     }
     return { pcm, durationMs: Math.round((total / 48000) * 1000), peak };
   }
@@ -340,6 +386,13 @@ await base.loginProcess.login({ authToken: token });
 const client = new Client(base);
 const prof = await base.talk.getProfile();
 log(`voice-bot logged in as ${prof.displayName}, allowed chats: ${[...ALLOWED_CHATS].join(",")}`);
+// 許可グループへの招待が未承諾なら承諾する (テストグループ用)
+for (const chatMid of ALLOWED_CHATS) {
+  try {
+    await base.talk.acceptChatInvitation({ request: { reqSeq: 0, chatMid } });
+    log(`accepted invitation to ${chatMid}`);
+  } catch {}
+}
 
 async function sendText(chatMid, text, relatedMessageId) {
   const sent = await base.talk.sendMessage({
@@ -465,6 +518,7 @@ async function stopRecording(s, reason = "") {
     `/復号失敗${JSON.stringify(s.recvStats.fail)}` +
     `/RTCPスキップ${s.recvStats.rtcpSkip}`;
   log(`/record stop (${reason}) ${sec}s peak=${peak} ${stats}`);
+  log(`/record diag ${JSON.stringify(recorder.diag)}`);
   scheduleIdleLeave();
   if (recorder.decoded === 0) {
     await sendText(s.chatMid,
@@ -571,6 +625,24 @@ client.on("message", (message) => {
 });
 client.listen({ talk: true, square: false });
 log("voice-bot listening (/voice, /set, /voicestop, /record, /recordstop)");
+// 自動往復テスト用: RECORD_AUTOTEST_CHAT=<chatMid> RECORD_AUTOTEST_SEC=<秒>
+// 起動直後にそのグループ通話で録音を開始し、指定秒後に停止して送信する。
+if (process.env.RECORD_AUTOTEST_CHAT) {
+  const chatMid = process.env.RECORD_AUTOTEST_CHAT;
+  const sec = Number(process.env.RECORD_AUTOTEST_SEC || 15);
+  setTimeout(() => {
+    void (async () => {
+      try {
+        await startRecording(chatMid, "autotest");
+        log(`autotest recording ${sec}s in ${chatMid}`);
+        await sleep(sec * 1000);
+        if (session?.recorder) await stopRecording(session, "autotest");
+      } catch (e) {
+        log(`autotest failed: ${e.message || e}`);
+      }
+    })();
+  }, 1000);
+}
 
 async function handleMessage(message) {
   if (message.isMyMessage) return;

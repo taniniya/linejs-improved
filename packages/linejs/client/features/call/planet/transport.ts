@@ -3145,7 +3145,26 @@ export class PlanetTransport implements CallTransport {
 			try {
 				const decrypted = await this.#decryptMediaRtp(wire);
 				if (this.#endReason) return;
-				const parsed = parseRtp(decrypted.rtp);
+				let parsed = parseRtp(decrypted.rtp);
+				// Group-call media arrives double-encapsulated: the SRTP
+				// payload is itself a complete RTP packet (the sender's
+				// original header + 0x0240 extension + EAS2 payload),
+				// relayed inside the mixer's RTP. Yielding it as-is made
+				// callers decode the inner header as Opus (loud garble).
+				// Unwrap one level in group mode when the payload parses
+				// as RTP with the same payload type.
+				if (
+					this.#groupJoined && parsed.payload.length > 12 &&
+					(parsed.payload[0] & 0xc0) === 0x80 &&
+					(parsed.payload[1] & 0x7f) === parsed.payloadType
+				) {
+					try {
+						const inner = parseRtp(parsed.payload);
+						if (inner.payload.length > 0) parsed = inner;
+					} catch {
+						// Not actually an inner RTP packet; keep outer.
+					}
+				}
 				this.#debug({
 					type: "media_recv",
 					bytes: wire.length,
