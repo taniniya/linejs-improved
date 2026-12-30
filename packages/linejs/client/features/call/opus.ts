@@ -11,7 +11,11 @@ interface OpusInstance {
 	delete(): void;
 }
 type OpusCtor = new (rate: number, channels: number, app: number) => OpusInstance;
-const OPUS_VOIP = 2048; // OPUS_APPLICATION_VOIP per opus.h
+const OPUS_APPLICATION = {
+	voip: 2048, // OPUS_APPLICATION_VOIP per opus.h
+	audio: 2049, // OPUS_APPLICATION_AUDIO
+	lowdelay: 2051, // OPUS_APPLICATION_RESTRICTED_LOWDELAY
+} as const;
 const OPUS_AUTO = -1000;
 const OPUS_SET_VBR_REQUEST = 4006;
 const OPUS_SET_BANDWIDTH_REQUEST = 4008;
@@ -47,8 +51,13 @@ export async function opusCodecFactory(): Promise<CodecFactory> {
 			bandwidth,
 			signal,
 			vbr,
+			application,
 		}): AudioEncoder {
-			const enc = new OpusCtor(sampleRate, channels, OPUS_VOIP);
+			const enc = new OpusCtor(
+				sampleRate,
+				channels,
+				OPUS_APPLICATION[application ?? "voip"],
+			);
 			if (bitrate !== undefined) enc.setBitrate(bitrate);
 			if (vbr !== undefined) enc.encoderCTL(OPUS_SET_VBR_REQUEST, vbr ? 1 : 0);
 			if (bandwidth) {
@@ -73,7 +82,7 @@ export async function opusCodecFactory(): Promise<CodecFactory> {
 			};
 		},
 		newDecoder({ sampleRate, channels }): AudioDecoder {
-			const dec = new OpusCtor(sampleRate, channels, OPUS_VOIP);
+			const dec = new OpusCtor(sampleRate, channels, OPUS_APPLICATION.voip);
 			return {
 				decode(packet: Uint8Array): PcmFrame {
 					const buf = dec.decode(Buffer.from(packet));

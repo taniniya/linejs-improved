@@ -205,3 +205,55 @@ test("opusCodecFactory: uses all interleaved stereo samples", async () => {
 	enc.close?.();
 	dec.close?.();
 });
+
+test("opusCodecFactory: audio application preserves tone fidelity better than voip", async () => {
+	const factory = await opusCodecFactory();
+	// Tone melody with note transitions: VOIP application processing
+	// roughens this audibly (measured SNR ~18dB vs ~38dB for AUDIO).
+	const freqs = [261.63, 392.0, 440.0, 349.23];
+	const pcm = new Int16Array(960 * 40);
+	for (let i = 0; i < pcm.length; i++) {
+		const f = freqs[Math.floor(i / (960 * 10))];
+		const t = i / 48000;
+		pcm[i] = Math.round(
+			0.3 * 32767 * (Math.sin(2 * Math.PI * f * t) + 0.3 * Math.sin(4 * Math.PI * f * t)),
+		);
+	}
+	const snr = (application: "voip" | "audio") => {
+		const enc = factory.newEncoder({
+			sampleRate: 48000,
+			channels: 1,
+			frameDurationMs: 20,
+			bitrate: 32000,
+			bandwidth: "superwideband",
+			signal: "music",
+			vbr: true,
+			application,
+		});
+		const dec = factory.newDecoder({ sampleRate: 48000, channels: 1 });
+		const out: number[] = [];
+		for (let off = 0; off + 960 <= pcm.length; off += 960) {
+			const pkt = enc.encode({
+				samples: pcm.subarray(off, off + 960),
+				sampleRate: 48000,
+				channels: 1,
+			});
+			assert.isOk(pkt);
+			out.push(...dec.decode(pkt)!.samples);
+		}
+		enc.close?.();
+		dec.close?.();
+		let best = -Infinity;
+		for (let d = 0; d < 1500; d++) {
+			let se = 0, ss = 0;
+			for (let i = 4800; i < pcm.length - 4800; i++) {
+				const e = out[i + d] - pcm[i];
+				se += e * e;
+				ss += pcm[i] * pcm[i];
+			}
+			best = Math.max(best, 10 * Math.log10(ss / se));
+		}
+		return best;
+	};
+	assert.isOk(snr("audio") > snr("voip") + 10);
+});

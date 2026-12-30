@@ -147,6 +147,9 @@ export class CallSession extends TypedEventEmitter<CallSessionEvents> {
 		const enc = (this.#encoder ??= this.#codecs.newEncoder({
 			sampleRate: 48000,
 			channels: 1,
+			// Playback audio (music/tones) roughens audibly under the
+			// speech-oriented VOIP application; see CodecFactory docs.
+			application: "audio",
 		}));
 		for await (const frame of source.frames({ signal })) {
 			if (signal.aborted) break;

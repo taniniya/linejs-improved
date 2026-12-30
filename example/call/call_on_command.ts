@@ -188,6 +188,7 @@ async function streamOpus(
 		bandwidth,
 		signal: opusSignal,
 		vbr: opusVbr,
+		application: "audio",
 	});
 	const frameSamples = Math.floor((SAMPLE_RATE * frameMs) / 1000);
 	let sentPackets = 0;

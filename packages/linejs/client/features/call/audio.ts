@@ -218,6 +218,13 @@ export interface CodecFactory {
 		bandwidth?: "narrowband" | "mediumband" | "wideband" | "superwideband" | "fullband";
 		signal?: "auto" | "voice" | "music";
 		vbr?: boolean;
+		/**
+		 * Opus encoder application. "voip" (default) applies speech-oriented
+		 * processing that audibly roughens music/tones (measured ~18dB SNR
+		 * vs ~38dB for "audio" on a tone melody at 32kbps SWB); use
+		 * "audio" when sending music or synthetic tones.
+		 */
+		application?: "voip" | "audio" | "lowdelay";
 	}): AudioEncoder;
 	newDecoder(opts: { sampleRate: number; channels: number }): AudioDecoder;
 }
