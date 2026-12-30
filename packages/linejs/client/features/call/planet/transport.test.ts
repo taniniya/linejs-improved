@@ -42,7 +42,12 @@ import {
 	wrapCcMsg,
 	wrapMcMsg,
 } from "./schema.ts";
-import { PlanetTransport } from "./transport.ts";
+import {
+	buildGroupRtcpFeedback,
+	buildGroupRtcpFmt12,
+	PlanetTransport,
+	type PlanetTransportOpts,
+} from "./transport.ts";
 import { packetizeNativeGroupOpusPairs } from "../audio.ts";
 import { createCallClient, parseIncomingCall } from "../mod.ts";
 import { parseIncomingAudioCall } from "../incoming.ts";
@@ -314,7 +319,11 @@ function groupAnswer(invalidStream = false): Uint8Array {
 	]);
 }
 
-function groupRelay(responseBody: Uint8Array, afterProvisional = false) {
+function groupRelay(
+	responseBody: Uint8Array,
+	afterProvisional = false,
+	transportOpts: Partial<PlanetTransportOpts> = {},
+) {
 	const peer = generateEphemeralKeypair();
 	const registrations: ReturnType<typeof decodePlanetMsg>[] = [];
 	const media: Uint8Array[] = [];
@@ -323,6 +332,7 @@ function groupRelay(responseBody: Uint8Array, afterProvisional = false) {
 		localMid: "u-local",
 		timeoutMs: 30,
 		groupDataSessionAfterProvisional: afterProvisional,
+		...transportOpts,
 		wireSend(wire, endpoint) {
 			if (endpoint.bootstrap) {
 				const request = decodePlanetMsg(endpoint.plaintext);
@@ -442,6 +452,81 @@ test("group final answer binds registration and AUDIO/DATA wire SSRCs", async ()
 	} finally {
 		await transport.close();
 	}
+});
+
+test("group RTCP feedback is periodic with xsrc sender SSRC and FMT12", async () => {
+	const relay = groupRelay(
+		concatBytes([groupField(1, 0), groupField(6, groupAnswer()), groupField(7, 88)]),
+		false,
+		{ groupRtcpFeedbackIntervalMs: 20, groupRtcpFmt12IntervalMs: 50 },
+	);
+	const { transport } = relay;
+	try {
+		await transport.connect({ route: relay.route });
+		const joined = await transport.joinGroupDetailed({ roomId: "c-room" });
+		assert.isOk(joined.mediaReady);
+		await new Promise((r) => setTimeout(r, 170));
+		const rtcp = relay.media.filter((wire) => (wire[1] & 0x7f) === 77);
+		const fmt11 = rtcp.filter((wire) => (wire[0] & 0x1f) === 11);
+		const fmt12 = rtcp.filter((wire) => (wire[0] & 0x1f) === 12);
+		const u32 = (b: Uint8Array, off: number) =>
+			((b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]) >>> 0;
+		assert.isOk(fmt11.length >= 4, `FMT11 periodic, got ${fmt11.length}`);
+		for (const wire of fmt11) {
+			assert.deepEqual(wire.length, 44);
+			assert.deepEqual(u32(wire, 4), 6803);
+		}
+		assert.isOk(fmt12.length >= 1, `FMT12 periodic, got ${fmt12.length}`);
+		assert.deepEqual(fmt12[0].length, 20);
+		assert.deepEqual(u32(fmt12[0], 4), 6803);
+		assert.deepEqual(u32(fmt12[0], 8), 13603);
+		await transport.close();
+		const sentAtClose = relay.media.length;
+		await new Promise((r) => setTimeout(r, 90));
+		assert.deepEqual(relay.media.length, sentAtClose, "RTCP stops on close");
+	} finally {
+		await transport.close();
+	}
+});
+
+test("group RTCP feedback can be disabled back to the legacy single packet", async () => {
+	const relay = groupRelay(
+		concatBytes([groupField(1, 0), groupField(6, groupAnswer()), groupField(7, 88)]),
+		false,
+		{ groupRtcpFeedback: false },
+	);
+	const { transport } = relay;
+	try {
+		await transport.connect({ route: relay.route });
+		await transport.joinGroupDetailed({ roomId: "c-room" });
+		const [payload] = packetizeNativeGroupOpusPairs(
+			[new Uint8Array([0xf8, 1]), new Uint8Array([0xf8, 2])],
+			{ inputPrefixBytes: 0, frameActivity: [true, true] },
+		);
+		for (let i = 0; i < 10; i++) {
+			await transport.send(payload, { timestampStep: 1920 });
+		}
+		await new Promise((r) => setTimeout(r, 60));
+		const rtcp = relay.media.filter((wire) => (wire[1] & 0x7f) === 77);
+		assert.deepEqual(rtcp.length, 1);
+		assert.deepEqual(rtcp[0].length, 48);
+		assert.deepEqual((rtcp[0][0] & 0x1f), 11);
+	} finally {
+		await transport.close();
+	}
+});
+
+test("group RTCP builders use native lengths and header words", () => {
+	const feedback = buildGroupRtcpFeedback({
+		senderSsrc: 6803,
+		rxAudioSsrc: 1001,
+		rxDataSsrc: 1003,
+	});
+	assert.deepEqual(feedback.length, 44);
+	assert.deepEqual((feedback[2] << 8) | feedback[3], 10);
+	const fmt12 = buildGroupRtcpFmt12({ senderSsrc: 6803, peerXsrc: 13603 });
+	assert.deepEqual(fmt12.length, 20);
+	assert.deepEqual(fmt12[0] & 0x1f, 12);
 });
 
 const answer = groupField(6, groupAnswer());

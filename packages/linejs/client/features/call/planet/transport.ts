@@ -140,6 +140,17 @@ export interface PlanetTransportOpts {
 	timeoutMs?: number;
 	keepaliveIntervalMs?: number;
 	mediaKeyMode?: PlanetMediaKeyMode;
+	/**
+	 * Native-shape group RTCP feedback: FMT11 every
+	 * `groupRtcpFeedbackIntervalMs` with the offer xsrc as sender SSRC,
+	 * plus FMT12 every `groupRtcpFmt12IntervalMs`. Enabled by default;
+	 * set to false for the legacy single 48-byte feedback packet.
+	 * Verified offline against the native wire shape only; peer
+	 * listening is not yet verified.
+	 */
+	groupRtcpFeedback?: boolean;
+	groupRtcpFeedbackIntervalMs?: number;
+	groupRtcpFmt12IntervalMs?: number;
 	rtpTimestampStep?: number;
 	preferIpv6?: boolean;
 	/** @deprecated Ignored: registration requires the final relay answer. */
@@ -386,7 +397,12 @@ const GROUP_DATA_RTP_PAYLOADS = [
 	new Uint8Array([0x80, 0x00, 0x00, 0x03, 0x00, 0x02, 0x40, 0xc8, 0x01, 0x01]),
 ];
 const GROUP_DATA_RTP_TIMESTAMP_STEPS = [0, 8, 20, 10, 20, 10, 20, 10, 20, 10];
-const GROUP_RTCP_SENDER_SSRC = 0x1a92;
+// Offer xsrc (type 67): local (67+1)*100+3, remote (67+1)*200+3.
+// Native feedback uses the xsrc as sender SSRC; the legacy fixed
+// 0x1a92 (6802) is one less and does not exist in the native binary.
+const GROUP_RTCP_SENDER_SSRC = 6803;
+const GROUP_RTCP_PEER_XSRC = 13603;
+const GROUP_RTCP_LEGACY_SENDER_SSRC = 0x1a92;
 const PINHOLE_ID_HIGH_BIT = 1n << 47n;
 const PINHOLE_ID_MASK = (1n << 48n) - 1n;
 let lastPinholeProbeId = 0n;
@@ -650,15 +666,17 @@ function putU32(out: Uint8Array, off: number, value: number): void {
 	out[off + 3] = value & 0xff;
 }
 
-function buildGroupRtcpFeedback(opts: {
+export function buildGroupRtcpFeedback(opts: {
 	senderSsrc: number;
 	rxAudioSsrc: number;
 	rxDataSsrc: number;
+	/** Native dominant length is 44 bytes; legacy sent 48. */
+	nativeLength?: boolean;
 }): Uint8Array {
-	const out = new Uint8Array(48);
+	const out = new Uint8Array(opts.nativeLength === false ? 48 : 44);
 	out[0] = 0x8b; // RTCP RTPFB, FMT=11
 	out[1] = 0xcd; // PT=205, logged as RTP-like payload type 77
-	putU16(out, 2, 11);
+	putU16(out, 2, out.length / 4 - 1);
 	putU32(out, 4, opts.senderSsrc);
 	putU32(out, 8, opts.senderSsrc);
 	out.set([0x00, 0x00, 0x01, 0x66, 0x00, 0x01, 0x00, 0xc8], 12);
@@ -667,7 +685,26 @@ function buildGroupRtcpFeedback(opts: {
 	putU32(out, 32, opts.rxAudioSsrc);
 	putU32(out, 36, 0);
 	putU32(out, 40, opts.rxAudioSsrc);
-	putU32(out, 44, 0);
+	if (out.length > 44) putU32(out, 44, 0);
+	return out;
+}
+
+/**
+ * Native FMT12 companion feedback, sent roughly every 5.05 s.
+ * Observed lengths are 20/24 bytes with sender = local xsrc and
+ * media SSRC = remote xsrc; the trailing payload words are not yet
+ * determined, so they are zero-filled.
+ */
+export function buildGroupRtcpFmt12(opts: {
+	senderSsrc: number;
+	peerXsrc: number;
+}): Uint8Array {
+	const out = new Uint8Array(20);
+	out[0] = 0x8c; // RTCP RTPFB, FMT=12
+	out[1] = 0xcd; // PT=205
+	putU16(out, 2, out.length / 4 - 1);
+	putU32(out, 4, opts.senderSsrc);
+	putU32(out, 8, opts.peerXsrc);
 	return out;
 }
 
@@ -861,6 +898,9 @@ export class PlanetTransport implements CallTransport {
 	#groupRxDataSsrc?: number;
 	#groupRtcpSsrc?: number;
 	#groupRtcpSent = false;
+	#groupRtcpTimer?: ReturnType<typeof setInterval>;
+	#groupRtcpFmt12Timer?: ReturnType<typeof setInterval>;
+	#groupRtcpLastSentAt = 0;
 	#remoteCcChanId = 0n;
 	#remoteMediaChanId = 0n;
 	#targetMid?: string;
@@ -909,6 +949,7 @@ export class PlanetTransport implements CallTransport {
 		this.#endReason = reason;
 		this.#closed = true;
 		this.#clearKeepalive();
+		this.#clearGroupRtcpTimers();
 		this.#rtpQueue = [];
 		this.#queued = [];
 		for (const waiter of this.#pending.splice(0)) {
@@ -977,6 +1018,8 @@ export class PlanetTransport implements CallTransport {
 		this.#groupRxDataSsrc = undefined;
 		this.#groupRtcpSsrc = undefined;
 		this.#groupRtcpSent = false;
+		this.#groupRtcpLastSentAt = 0;
+		this.#clearGroupRtcpTimers();
 		this.#remoteCcChanId = 0n;
 		this.#remoteMediaChanId = 0n;
 		this.#targetMid = undefined;
@@ -2107,6 +2150,7 @@ export class PlanetTransport implements CallTransport {
 		await this.#sendPinholeProbes();
 		await this.#sendKeepalive();
 		this.#startKeepalive(participateRsp.aliveRptInterval);
+		if (mediaReady) this.#startGroupRtcpFeedback();
 		return {
 			plaintext: reply.plaintext,
 			message: reply.message,
@@ -2288,7 +2332,10 @@ export class PlanetTransport implements CallTransport {
 			peerOffer.media.find((m) => m.name === "A" && m.enabled !== 0 && m.rtpId !== undefined) ??
 			peerOffer.media.find((m) => m.kind === 1 && m.enabled !== 0 && m.rtpId !== undefined);
 		if (this.#groupJoined) {
-			this.#groupRtcpSsrc = GROUP_RTCP_SENDER_SSRC;
+			this.#groupRtcpSsrc =
+				this.#opts.groupRtcpFeedback === false
+					? GROUP_RTCP_LEGACY_SENDER_SSRC
+					: GROUP_RTCP_SENDER_SSRC;
 		}
 		// Field 11 is the local answer's send stream, not the peer's field 61.
 		const incomingSsrc = this.#incoming
@@ -2827,37 +2874,56 @@ export class PlanetTransport implements CallTransport {
 		);
 	}
 
-	async #sendGroupRtcpFeedback(): Promise<void> {
-		if (
-			this.#groupRtcpSent ||
-			!this.#groupJoined ||
-			!this.#rtp ||
-			!this.#groupRtcpSsrc ||
-			!this.#groupRxAudioSsrc ||
-			!this.#groupRxDataSsrc
-		) {
-			return;
+	#clearGroupRtcpTimers(): void {
+		if (this.#groupRtcpTimer !== undefined) clearInterval(this.#groupRtcpTimer);
+		if (this.#groupRtcpFmt12Timer !== undefined) {
+			clearInterval(this.#groupRtcpFmt12Timer);
 		}
-		if (this.#groupAudioExtensionIndex < 8) return;
-		this.#groupRtcpSent = true;
-		const wire = buildGroupRtcpFeedback({
-			senderSsrc: this.#groupRtcpSsrc,
-			rxAudioSsrc: this.#groupRxAudioSsrc,
-			rxDataSsrc: this.#groupRxDataSsrc,
-		});
+		this.#groupRtcpTimer = undefined;
+		this.#groupRtcpFmt12Timer = undefined;
+	}
+
+	#startGroupRtcpFeedback(): void {
+		if (this.#opts.groupRtcpFeedback === false || this.#closed) return;
+		this.#clearGroupRtcpTimers();
+		const intervalMs = Math.max(
+			10,
+			Math.floor(this.#opts.groupRtcpFeedbackIntervalMs ?? 200),
+		);
+		void this.#sendGroupRtcpFeedback(true).catch(() => {});
+		this.#groupRtcpTimer = setInterval(() => {
+			void this.#sendGroupRtcpFeedback(true).catch(() => {});
+		}, intervalMs);
+		(this.#groupRtcpTimer as { unref?: () => void }).unref?.();
+		const fmt12IntervalMs = Math.floor(
+			this.#opts.groupRtcpFmt12IntervalMs ?? 5050,
+		);
+		if (fmt12IntervalMs > 0) {
+			this.#groupRtcpFmt12Timer = setInterval(
+				() => {
+					void this.#sendGroupRtcpFmt12().catch(() => {});
+				},
+				Math.max(10, fmt12IntervalMs),
+			);
+			(this.#groupRtcpFmt12Timer as { unref?: () => void }).unref?.();
+		}
+	}
+
+	async #sendGroupRtcpWire(wire: Uint8Array, fmt: number): Promise<void> {
 		this.#debug({
 			type: "group_rtcp_feedback_send",
 			bytes: wire.length,
+			fmt,
 			payloadType: wire[1] & 0x7f,
 			senderSsrc: this.#groupRtcpSsrc,
 			rxAudioSsrc: this.#groupRxAudioSsrc,
 			rxDataSsrc: this.#groupRxDataSsrc,
-			port: this.#rtp.port,
+			port: this.#rtp!.port,
 		});
 		if (this.#opts.wireSend) {
 			await this.#opts.wireSend(wire, {
-				host: this.#rtp.host,
-				port: this.#rtp.port,
+				host: this.#rtp!.host,
+				port: this.#rtp!.port,
 				bootstrap: false,
 				seq: 0,
 				plainLen: wire.length,
@@ -2871,6 +2937,63 @@ export class PlanetTransport implements CallTransport {
 			this.#sock!.send(Buffer.from(wire), this.#rtp!.port, this.#rtp!.host, (e) =>
 				e ? rj(e) : res(),
 			),
+		);
+	}
+
+	async #sendGroupRtcpFmt12(): Promise<void> {
+		if (
+			this.#closed ||
+			!this.#groupJoined ||
+			!this.#rtp ||
+			!this.#groupRtcpSsrc
+		) {
+			return;
+		}
+		await this.#sendGroupRtcpWire(
+			buildGroupRtcpFmt12({
+				senderSsrc: this.#groupRtcpSsrc,
+				peerXsrc: GROUP_RTCP_PEER_XSRC,
+			}),
+			12,
+		);
+	}
+
+	async #sendGroupRtcpFeedback(force = false): Promise<void> {
+		if (
+			!this.#groupJoined ||
+			!this.#rtp ||
+			!this.#groupRtcpSsrc ||
+			!this.#groupRxAudioSsrc ||
+			!this.#groupRxDataSsrc
+		) {
+			return;
+		}
+		const native = this.#opts.groupRtcpFeedback !== false;
+		if (!native) {
+			// Legacy: one 48-byte packet after the initial audio burst.
+			if (this.#groupRtcpSent || this.#groupAudioExtensionIndex < 8) return;
+			this.#groupRtcpSent = true;
+		} else if (!force) {
+			// send() path: the timer owns the cadence; only fill in if
+			// the timer has not fired within one interval (throttled
+			// timers, suspended process).
+			const intervalMs = Math.max(
+				10,
+				Math.floor(this.#opts.groupRtcpFeedbackIntervalMs ?? 200),
+			);
+			if (Date.now() - this.#groupRtcpLastSentAt < intervalMs) return;
+			if (this.#groupRtcpTimer === undefined) this.#startGroupRtcpFeedback();
+			if (Date.now() - this.#groupRtcpLastSentAt < intervalMs) return;
+		}
+		this.#groupRtcpLastSentAt = Date.now();
+		await this.#sendGroupRtcpWire(
+			buildGroupRtcpFeedback({
+				senderSsrc: this.#groupRtcpSsrc,
+				rxAudioSsrc: this.#groupRxAudioSsrc,
+				rxDataSsrc: this.#groupRxDataSsrc,
+				nativeLength: native,
+			}),
+			11,
 		);
 	}
 
