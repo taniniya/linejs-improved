@@ -18,6 +18,8 @@ cd ~/linejs-improved
 # 自己テスト（LINE接続なし、合成とパケット化のみ）
 ~/node24/bin/node example/voice/voice-bot.mjs --selftest "こんにちは"
 ~/node24/bin/node example/voice/voice-bot.mjs --list-speakers
+# 録音パイプラインの自己テスト（LINE接続なし）
+~/node24/bin/node example/voice/voice-bot.mjs --selftest-record
 ```
 
 ## コマンド（許可グループ内のみ）
@@ -28,6 +30,8 @@ cd ~/linejs-improved
 | `/set` | 話者一覧を番号付きで表示。一覧メッセージへ**返信で番号**を打つと切り替え |
 | `/set <番号>` | 番号で直接切り替え |
 | `/voicestop` | キューを消して通話から退出 |
+| `/record` | グループ通話に参加して録音開始（録音中に再送で停止） |
+| `/recordstop` | 録音停止し、音声ファイル（m4a）をチャットに送信 |
 
 - 話者設定はユーザーごとに保持され、`voice-settings.json` に保存されます
   （既定は ずんだもん（ノーマル））。`/set` の一覧には現在の選択が表示されます。
@@ -45,6 +49,7 @@ cd ~/linejs-improved
 | `VOICE_SETTINGS_FILE` | `~/linejs-improved/voice-settings.json` | 話者設定の保存先 |
 | `VOICE_MAX_CHARS` | `200` | 読み上げ上限文字数 |
 | `VOICE_IDLE_LEAVE_MS` | `45000` | 再生後の退出までの待ち時間 |
+| `RECORD_MAX_MS` | `1800000` | 録音上限（30分、自動停止して送信） |
 
 ## 内部条件（実機確認済みの組み合わせ）
 
@@ -53,3 +58,13 @@ cd ~/linejs-improved
 - Opus: 48kHz mono / superwideband / signal music / 32kbps / VBR /
   application audio（VOIPモードだとガサガサになるため）
 - VOICEVOXのWAV（24kHz）を48kHzへリサンプルし、前後に無音を付けます
+
+## 録音の仕様
+
+- 受信メディアをSSRCごとにデコードし、RTPタイムスタンプで整列して
+  1トラックにミックスします。欠落区間は無音になります。
+- Bot自身の `/voice` 再生音はサーバーから戻ってこないため、
+  録音には入りません（相手の声のみ）。
+- 停止時に m4a（ffmpegで変換、失敗時はWAV）を音声メッセージとして
+  送信し、受信パケット数・デコード数・復号成功/失敗のPT別内訳を
+  チャットに報告します。

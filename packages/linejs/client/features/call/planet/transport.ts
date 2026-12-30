@@ -224,6 +224,16 @@ export interface PlanetIncomingMessage {
 	message?: ReturnType<typeof decodePlanetMsg>;
 }
 
+/** One authenticated inbound media packet, with its RTP header fields. */
+export interface PlanetReceivedMedia {
+	payload: Uint8Array;
+	payloadType: number;
+	seq: number;
+	timestamp: number;
+	ssrc: number;
+	marker: boolean;
+}
+
 export interface PlanetAnswerResult {
 	plaintext: Uint8Array;
 	message: ReturnType<typeof decodePlanetMsg>;
@@ -3104,12 +3114,34 @@ export class PlanetTransport implements CallTransport {
 	}
 
 	async *receive(): AsyncIterable<Uint8Array> {
+		for await (const media of this.receiveDetailed()) {
+			yield media.payload;
+		}
+	}
+
+	/**
+	 * Like receive(), but yields the RTP header fields too, so callers can
+	 * separate speakers by SSRC, drop non-audio payload types (e.g. FEC),
+	 * and align frames on the RTP timestamp when recording.
+	 */
+	async *receiveDetailed(): AsyncIterable<PlanetReceivedMedia> {
 		if (!this.#srtpRecv) {
 			throw new Error("PlanetTransport.receive: media not established");
 		}
 		while (true) {
 			const wire = await this.#takeRtp();
 			if (!wire) return;
+			// RTCP shares the media socket (second byte 192-223). It is not
+			// SRTP media; trying to decrypt it only produced decrypt-fail
+			// noise (the bulk of media_decrypt_fail counts in group calls).
+			if (wire.length > 1 && wire[1] >= 192 && wire[1] <= 223) {
+				this.#debug({
+					type: "media_rtcp_skip",
+					bytes: wire.length,
+					rtcpPacketType: wire[1],
+				});
+				continue;
+			}
 			try {
 				const decrypted = await this.#decryptMediaRtp(wire);
 				if (this.#endReason) return;
@@ -3123,7 +3155,14 @@ export class PlanetTransport implements CallTransport {
 					mediaKeyMode: decrypted.mode,
 					mediaKeySwitched: decrypted.switched,
 				});
-				yield parsed.payload;
+				yield {
+					payload: parsed.payload,
+					payloadType: parsed.payloadType,
+					seq: parsed.seq,
+					timestamp: parsed.timestamp,
+					ssrc: parsed.ssrc,
+					marker: parsed.marker,
+				};
 			} catch (e) {
 				this.#debug({
 					type: "media_decrypt_fail",

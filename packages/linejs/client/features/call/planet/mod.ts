@@ -68,6 +68,7 @@ export {
 	type PlanetIncomingMessage,
 	type PlanetInviteResult,
 	type PlanetLocalMediaOffer,
+	type PlanetReceivedMedia,
 	PlanetTransport,
 	type PlanetTransportOpts,
 } from "./transport.ts";

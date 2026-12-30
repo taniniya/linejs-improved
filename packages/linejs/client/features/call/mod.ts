@@ -71,6 +71,7 @@ export {
 	type PlanetFixedHdr,
 	type PlanetInviteResult,
 	type PlanetLocalMediaOffer,
+	type PlanetReceivedMedia,
 	PlanetTransport,
 	type PlanetTransportOpts,
 	type TransportKeys,
