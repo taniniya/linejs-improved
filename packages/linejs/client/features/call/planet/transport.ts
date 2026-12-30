@@ -151,6 +151,14 @@ export interface PlanetTransportOpts {
 	groupRtcpFeedback?: boolean;
 	groupRtcpFeedbackIntervalMs?: number;
 	groupRtcpFmt12IntervalMs?: number;
+	/**
+	 * Dynamic ALI (audio level indication) RTP extension for group
+	 * audio: activity/level bytes follow the measured level passed to
+	 * `send()` as `audioLevelDb` (or a payload-size estimate when
+	 * omitted) instead of a fixed replay sequence. Enabled by
+	 * default; listening is not yet verified.
+	 */
+	groupAudioLevelExtension?: boolean;
 	rtpTimestampStep?: number;
 	preferIpv6?: boolean;
 	/** @deprecated Ignored: registration requires the final relay answer. */
@@ -384,6 +392,54 @@ const GROUP_AUDIO_RTP_EXTENSIONS = [
 	new Uint8Array([0x01, 0x02, 0xc0, 0x40, 0x50, 0x00, 0x00, 0x00]),
 	new Uint8Array([0x01, 0x02, 0xc0, 0x40, 0x52, 0x00, 0x00, 0x00]),
 ];
+const GROUP_ALI_ACTIVITY_STEPS: Array<[number, number]> = [
+	// [max attenuation dB, activity byte] from the native capture:
+	// loud speech is 0x68 with level ~25, near-silence 0x40/127,
+	// DTX 0x00/127.
+	[30, 0x68],
+	[40, 0x64],
+	[50, 0x60],
+	[60, 0x58],
+	[70, 0x54],
+	[80, 0x50],
+	[90, 0x48],
+	[100, 0x44],
+	[127, 0x40],
+];
+
+/**
+ * Build the 8-byte group audio RTP extension data (profile 0x0240):
+ * `01 02 c0 <activity> <level> 00 00 00`, where level is attenuation
+ * in dB (0 = loudest, 127 = silence). Without a measured level the
+ * EAS2 payload size is used as a coarse proxy.
+ */
+export function buildGroupAudioRtpExtension(opts: {
+	audioLevelDb?: number;
+	audioActive?: boolean;
+	payloadBytes?: number;
+}): { extension: Uint8Array; active: boolean; level: number } {
+	let level: number;
+	if (opts.audioActive === false) {
+		level = 127;
+	} else if (opts.audioLevelDb !== undefined && Number.isFinite(opts.audioLevelDb)) {
+		level = Math.min(127, Math.max(0, Math.round(-opts.audioLevelDb)));
+	} else if (opts.payloadBytes !== undefined) {
+		level = Math.min(127, Math.max(15, Math.round(160 - opts.payloadBytes)));
+	} else {
+		level = 25;
+	}
+	const active = opts.audioActive ?? level < 100;
+	const activity =
+		opts.audioActive === false
+			? 0x00
+			: (GROUP_ALI_ACTIVITY_STEPS.find(([max]) => level <= max)?.[1] ?? 0x40);
+	return {
+		extension: new Uint8Array([0x01, 0x02, 0xc0, activity, level, 0, 0, 0]),
+		active,
+		level,
+	};
+}
+
 const GROUP_DATA_RTP_PAYLOADS = [
 	new Uint8Array([0x80, 0x00, 0x00, 0x40, 0x00, 0x05, 0x02, 0x05, 0x00, 0x00, 0x00]),
 	new Uint8Array([0x80, 0x00, 0x00, 0x40, 0x00, 0x05, 0x02, 0x05, 0x00, 0x00, 0x00]),
@@ -893,6 +949,7 @@ export class PlanetTransport implements CallTransport {
 	#groupDataSessionSent = false;
 	#groupAudioSsrc?: number;
 	#groupAudioExtensionIndex = 0;
+	#groupAudioWasActive = false;
 	#groupRxAudioSsrc?: number;
 	#groupDataSsrc?: number;
 	#groupRxDataSsrc?: number;
@@ -1013,6 +1070,7 @@ export class PlanetTransport implements CallTransport {
 		this.#groupDataSessionSent = false;
 		this.#groupAudioSsrc = undefined;
 		this.#groupAudioExtensionIndex = 0;
+		this.#groupAudioWasActive = false;
 		this.#groupRxAudioSsrc = undefined;
 		this.#groupDataSsrc = undefined;
 		this.#groupRxDataSsrc = undefined;
@@ -2744,18 +2802,27 @@ export class PlanetTransport implements CallTransport {
 		}
 	}
 
-	async send(opusPacket: Uint8Array, opts: { timestampStep?: number } = {}): Promise<void> {
+	async send(
+		opusPacket: Uint8Array,
+		opts: {
+			timestampStep?: number;
+			/** Measured PCM level in dBFS (negative) for the ALI extension. */
+			audioLevelDb?: number;
+			/** Explicit non-silence activity for the ALI extension/marker. */
+			audioActive?: boolean;
+		} = {},
+	): Promise<void> {
 		if (this.#endReason) throw callEndedError(this.#endReason);
 		if (!this.#srtpSend || !this.#rtp) {
 			throw new Error("PlanetTransport.send: media not established");
 		}
 		const timestampStep = opts.timestampStep ?? this.#opts.rtpTimestampStep ?? 960;
-		const extensionData = this.#nextAudioRtpExtension();
+		const { extensionData, marker } = this.#nextAudioRtpExtension(opusPacket, opts);
 		const timestamp = this.#nextAudioRtpTimestamp(timestampStep);
 		const seq = this.#rtp.seq++ & 0xffff;
 		const rtp = buildRtp({
 			payloadType: this.#rtp.payloadType,
-			marker: this.#groupJoined && this.#groupAudioExtensionIndex === 3,
+			marker,
 			seq,
 			timestamp,
 			ssrc: this.#rtp.ssrc,
@@ -2813,14 +2880,28 @@ export class PlanetTransport implements CallTransport {
 		return (this.#rtp!.timestamp += timestampStep) >>> 0;
 	}
 
-	#nextAudioRtpExtension(): Uint8Array | undefined {
-		if (!this.#groupJoined) return undefined;
-		const extension =
-			GROUP_AUDIO_RTP_EXTENSIONS[
-				Math.min(this.#groupAudioExtensionIndex, GROUP_AUDIO_RTP_EXTENSIONS.length - 1)
-			] ?? GROUP_AUDIO_RTP_EXTENSION;
-		this.#groupAudioExtensionIndex++;
-		return extension;
+	#nextAudioRtpExtension(
+		payload: Uint8Array,
+		opts: { audioLevelDb?: number; audioActive?: boolean },
+	): { extensionData: Uint8Array | undefined; marker: boolean } {
+		if (!this.#groupJoined) return { extensionData: undefined, marker: false };
+		const index = this.#groupAudioExtensionIndex++;
+		if (this.#opts.groupAudioLevelExtension === false) {
+			const extension =
+				GROUP_AUDIO_RTP_EXTENSIONS[
+					Math.min(index, GROUP_AUDIO_RTP_EXTENSIONS.length - 1)
+				] ?? GROUP_AUDIO_RTP_EXTENSION;
+			return { extensionData: extension, marker: index === 2 };
+		}
+		const { extension, active } = buildGroupAudioRtpExtension({
+			audioLevelDb: opts.audioLevelDb,
+			audioActive: opts.audioActive,
+			payloadBytes: payload.length,
+		});
+		// Native marker: first packet and talk-spurt restarts.
+		const marker = active && !this.#groupAudioWasActive;
+		this.#groupAudioWasActive = active;
+		return { extensionData: extension, marker };
 	}
 
 	async #sendGroupDataRtpControl(): Promise<void> {

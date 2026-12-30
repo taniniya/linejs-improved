@@ -193,13 +193,26 @@ async function streamOpus(
 	let sentBytes = 0;
 	try {
 		if (opts.nativeGroupPacketize) {
-			const { packets, frameActivity } = encodeOpusPackets(encoder, samples, repeats, frameSamples);
-			for (const payload of packetizeNativeGroupOpusPairs(packets, {
+			const { packets, frameActivity, frameLevelsDb } = encodeOpusPackets(
+				encoder,
+				samples,
+				repeats,
+				frameSamples,
+			);
+			const groupPackets = packetizeNativeGroupOpusPairs(packets, {
 				inputPrefixBytes: payloadPrefix.length,
 				frameActivity,
-			})) {
+			});
+			for (const [index, payload] of groupPackets.entries()) {
 				await transport.send(payload, {
 					timestampStep: frameSamples * 2,
+					audioLevelDb: Math.max(
+						frameLevelsDb[index * 2] ?? -127,
+						frameLevelsDb[index * 2 + 1] ?? -127,
+					),
+					audioActive: Boolean(
+						frameActivity[index * 2] || frameActivity[index * 2 + 1],
+					),
 				});
 				sentPackets++;
 				sentBytes += payload.length;
@@ -238,9 +251,10 @@ function encodeOpusPackets(
 	samples: Int16Array,
 	repeats: number,
 	frameSamples: number,
-): { packets: Uint8Array[]; frameActivity: boolean[] } {
+): { packets: Uint8Array[]; frameActivity: boolean[]; frameLevelsDb: number[] } {
 	const packets: Uint8Array[] = [];
 	const frameActivity: boolean[] = [];
+	const frameLevelsDb: number[] = [];
 	// Pad the last pair with silence rather than dropping an unpaired frame.
 	const paddedLength = Math.ceil(samples.length / (frameSamples * 2)) * frameSamples * 2;
 	for (let repeat = 0; repeat < repeats; repeat++) {
@@ -259,9 +273,13 @@ function encodeOpusPackets(
 			// Simple PCM non-silence meter, not the native encoder's VAD.
 			// Unvoiced audio is active too; never use a speech-only classifier here.
 			frameActivity.push(frame.some((sample) => sample !== 0));
+			let sumSquares = 0;
+			for (const sample of frame) sumSquares += sample * sample;
+			const rms = Math.sqrt(sumSquares / frame.length) / 32768;
+			frameLevelsDb.push(rms > 0 ? 20 * Math.log10(rms) : -127);
 		}
 	}
-	return { packets, frameActivity };
+	return { packets, frameActivity, frameLevelsDb };
 }
 
 async function loadWavForCall(path: string | URL, audioGain: number): Promise<Int16Array> {

@@ -43,6 +43,7 @@ import {
 	wrapMcMsg,
 } from "./schema.ts";
 import {
+	buildGroupAudioRtpExtension,
 	buildGroupRtcpFeedback,
 	buildGroupRtcpFmt12,
 	PlanetTransport,
@@ -527,6 +528,65 @@ test("group RTCP builders use native lengths and header words", () => {
 	const fmt12 = buildGroupRtcpFmt12({ senderSsrc: 6803, peerXsrc: 13603 });
 	assert.deepEqual(fmt12.length, 20);
 	assert.deepEqual(fmt12[0] & 0x1f, 12);
+});
+
+test("group ALI extension follows measured level and marker restarts", async () => {
+	const relay = groupRelay(
+		concatBytes([groupField(1, 0), groupField(6, groupAnswer()), groupField(7, 88)]),
+		false,
+		{ groupRtcpFeedback: false },
+	);
+	const { transport } = relay;
+	try {
+		await transport.connect({ route: relay.route });
+		await transport.joinGroupDetailed({ roomId: "c-room" });
+		const [payload] = packetizeNativeGroupOpusPairs(
+			[new Uint8Array([0xf8, 1]), new Uint8Array([0xf8, 2])],
+			{ inputPrefixBytes: 0, frameActivity: [true, true] },
+		);
+		await transport.send(payload, { timestampStep: 1920, audioLevelDb: -25 });
+		await transport.send(payload, { timestampStep: 1920, audioLevelDb: -25 });
+		await transport.send(payload, {
+			timestampStep: 1920,
+			audioLevelDb: -127,
+			audioActive: false,
+		});
+		await transport.send(payload, { timestampStep: 1920, audioLevelDb: -45 });
+		const local = transport.localMediaOffer!;
+		const audioContext = await deriveSrtpContext(
+			derivePlanetMediaStreamKeying(local.material.mediaSecret, "AUDIO"),
+		);
+		const audio = relay.media.filter((wire) => (wire[1] & 0x7f) === 96);
+		const extensions: number[][] = [];
+		const markers: boolean[] = [];
+		for (const wire of audio) {
+			const rtp = await srtpDecrypt(audioContext, wire);
+			extensions.push([...rtp.subarray(16, 24)]);
+			markers.push(parseRtp(rtp).marker);
+		}
+		assert.deepEqual(extensions[0], [0x01, 0x02, 0xc0, 0x68, 25, 0, 0, 0]);
+		assert.deepEqual(extensions[2], [0x01, 0x02, 0xc0, 0x00, 127, 0, 0, 0]);
+		assert.deepEqual(extensions[3][3], 0x60);
+		assert.deepEqual(extensions[3][4], 45);
+		assert.deepEqual(markers, [true, false, false, true]);
+	} finally {
+		await transport.close();
+	}
+});
+
+test("group ALI extension builder maps levels and payload-size fallback", () => {
+	assert.deepEqual(
+		buildGroupAudioRtpExtension({ audioLevelDb: -10 }).extension[3],
+		0x68,
+	);
+	assert.deepEqual(
+		buildGroupAudioRtpExtension({ audioActive: false }).extension[4],
+		127,
+	);
+	const loud = buildGroupAudioRtpExtension({ payloadBytes: 180 });
+	assert.deepEqual(loud.extension[3], 0x68);
+	const quiet = buildGroupAudioRtpExtension({ payloadBytes: 33 });
+	assert.deepEqual(quiet.active, false);
 });
 
 const answer = groupField(6, groupAnswer());
