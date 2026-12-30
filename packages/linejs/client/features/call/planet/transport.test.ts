@@ -329,6 +329,7 @@ function groupRelay(
 	const peer = generateEphemeralKeypair();
 	const registrations: ReturnType<typeof decodePlanetMsg>[] = [];
 	const participateBodies: Uint8Array[] = [];
+	const controls: string[] = [];
 	const media: Uint8Array[] = [];
 	let receiveKeys: TransportKeys;
 	const transport = new PlanetTransport({
@@ -388,8 +389,12 @@ function groupRelay(
 			const plain = decryptRegularWire(receiveKeys, wire);
 			assert.isOk(plain, "outbound control authenticates");
 			// Pinhole probes are raw transport payloads rather than protobuf.
-			if (plain.length === 519 || plain.length === 10) return;
+			if (plain.length === 519 || plain.length === 10) {
+				controls.push("probe");
+				return;
+			}
 			const msg = decodePlanetMsg(plain);
+			if (msg.scBytes) controls.push("sc_keepalive");
 			if (msg.mc?.bodyTag === MC_MSG.DATA_REQ) registrations.push(msg);
 		},
 	});
@@ -401,7 +406,7 @@ function groupRelay(
 		...baseRoute,
 		token: "synthetic-group-token",
 	} as unknown as CallRouteLike;
-	return { transport, route, registrations, media, participateBodies };
+	return { transport, route, registrations, media, participateBodies, controls };
 }
 
 test("group final answer binds registration and AUDIO/DATA wire SSRCs", async () => {
@@ -607,6 +612,41 @@ test("group participate carries ue_extra_info display_name", async () => {
 		assert.isOk(ue instanceof Uint8Array);
 		assert.deepEqual(decodePlanetUeExtraInfo(ue).ueType, 1);
 		assert.deepEqual(decodePlanetUeExtraInfo(ue).displayName, "Verify Bot");
+	} finally {
+		await relay.transport.close();
+	}
+});
+
+test("group join sends no pinhole probes and repeats SC keepalive", async () => {
+	const relay = groupRelay(
+		concatBytes([groupField(1, 0), groupField(6, groupAnswer()), groupField(7, 88)]),
+		false,
+		{ groupRtcpFeedback: false, keepaliveIntervalMs: 30 },
+	);
+	try {
+		await relay.transport.connect({ route: relay.route });
+		await relay.transport.joinGroupDetailed({ roomId: "c-room" });
+		await new Promise((r) => setTimeout(r, 110));
+		assert.deepEqual(relay.controls.filter((c) => c === "probe").length, 0);
+		assert.isOk(
+			relay.controls.filter((c) => c === "sc_keepalive").length >= 3,
+			"initial + periodic SC keepalive",
+		);
+	} finally {
+		await relay.transport.close();
+	}
+});
+
+test("group pinhole probes can be re-enabled for the legacy join shape", async () => {
+	const relay = groupRelay(
+		concatBytes([groupField(1, 0), groupField(6, groupAnswer()), groupField(7, 88)]),
+		false,
+		{ groupRtcpFeedback: false, groupPinholeProbes: true },
+	);
+	try {
+		await relay.transport.connect({ route: relay.route });
+		await relay.transport.joinGroupDetailed({ roomId: "c-room" });
+		assert.deepEqual(relay.controls.filter((c) => c === "probe").length, 17);
 	} finally {
 		await relay.transport.close();
 	}
