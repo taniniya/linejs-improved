@@ -245,6 +245,15 @@ pnpm test
 pnpm exec tsx scripts/verify-group-call-shape.ts --strict
 ```
 
+## AI使用について / AI-assisted development
+
+このプロジェクトの調査・実装・検証・ドキュメント作成は、AIアシスタント
+（Muse）の支援を受けて開発しています。実機検証と最終判断は人間が行っています。
+
+> Development of this project (investigation, implementation, verification,
+> and documentation) is AI-assisted (Muse). Live-device verification and
+> final decisions are done by a human.
+
 ## クレジット / Credits
 
 - Upstream: [evex-dev/linejs](https://github.com/evex-dev/linejs)
