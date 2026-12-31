@@ -212,9 +212,7 @@ async function streamOpus(
 						frameLevelsDb[index * 2] ?? -127,
 						frameLevelsDb[index * 2 + 1] ?? -127,
 					),
-					audioActive: Boolean(
-						frameActivity[index * 2] || frameActivity[index * 2 + 1],
-					),
+					audioActive: Boolean(frameActivity[index * 2] || frameActivity[index * 2 + 1]),
 				});
 				sentPackets++;
 				sentBytes += payload.length;

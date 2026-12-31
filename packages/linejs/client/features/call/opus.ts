@@ -53,11 +53,7 @@ export async function opusCodecFactory(): Promise<CodecFactory> {
 			vbr,
 			application,
 		}): AudioEncoder {
-			const enc = new OpusCtor(
-				sampleRate,
-				channels,
-				OPUS_APPLICATION[application ?? "voip"],
-			);
+			const enc = new OpusCtor(sampleRate, channels, OPUS_APPLICATION[application ?? "voip"]);
 			if (bitrate !== undefined) enc.setBitrate(bitrate);
 			if (vbr !== undefined) enc.encoderCTL(OPUS_SET_VBR_REQUEST, vbr ? 1 : 0);
 			if (bandwidth) {

@@ -775,10 +775,7 @@ export function buildGroupRtcpFeedback(opts: {
  * media SSRC = remote xsrc; the trailing payload words are not yet
  * determined, so they are zero-filled.
  */
-export function buildGroupRtcpFmt12(opts: {
-	senderSsrc: number;
-	peerXsrc: number;
-}): Uint8Array {
+export function buildGroupRtcpFmt12(opts: { senderSsrc: number; peerXsrc: number }): Uint8Array {
 	const out = new Uint8Array(20);
 	out[0] = 0x8c; // RTCP RTPFB, FMT=12
 	out[1] = 0xcd; // PT=205
@@ -2923,9 +2920,8 @@ export class PlanetTransport implements CallTransport {
 		const index = this.#groupAudioExtensionIndex++;
 		if (this.#opts.groupAudioLevelExtension === false) {
 			const extension =
-				GROUP_AUDIO_RTP_EXTENSIONS[
-					Math.min(index, GROUP_AUDIO_RTP_EXTENSIONS.length - 1)
-				] ?? GROUP_AUDIO_RTP_EXTENSION;
+				GROUP_AUDIO_RTP_EXTENSIONS[Math.min(index, GROUP_AUDIO_RTP_EXTENSIONS.length - 1)] ??
+				GROUP_AUDIO_RTP_EXTENSION;
 			return { extensionData: extension, marker: index === 2 };
 		}
 		const { extension, active } = buildGroupAudioRtpExtension({
@@ -3002,18 +2998,13 @@ export class PlanetTransport implements CallTransport {
 	#startGroupRtcpFeedback(): void {
 		if (this.#opts.groupRtcpFeedback === false || this.#closed) return;
 		this.#clearGroupRtcpTimers();
-		const intervalMs = Math.max(
-			10,
-			Math.floor(this.#opts.groupRtcpFeedbackIntervalMs ?? 200),
-		);
+		const intervalMs = Math.max(10, Math.floor(this.#opts.groupRtcpFeedbackIntervalMs ?? 200));
 		void this.#sendGroupRtcpFeedback(true).catch(() => {});
 		this.#groupRtcpTimer = setInterval(() => {
 			void this.#sendGroupRtcpFeedback(true).catch(() => {});
 		}, intervalMs);
 		(this.#groupRtcpTimer as { unref?: () => void }).unref?.();
-		const fmt12IntervalMs = Math.floor(
-			this.#opts.groupRtcpFmt12IntervalMs ?? 5050,
-		);
+		const fmt12IntervalMs = Math.floor(this.#opts.groupRtcpFmt12IntervalMs ?? 5050);
 		if (fmt12IntervalMs > 0) {
 			this.#groupRtcpFmt12Timer = setInterval(
 				() => {
@@ -3057,12 +3048,7 @@ export class PlanetTransport implements CallTransport {
 	}
 
 	async #sendGroupRtcpFmt12(): Promise<void> {
-		if (
-			this.#closed ||
-			!this.#groupJoined ||
-			!this.#rtp ||
-			!this.#groupRtcpSsrc
-		) {
+		if (this.#closed || !this.#groupJoined || !this.#rtp || !this.#groupRtcpSsrc) {
 			return;
 		}
 		await this.#sendGroupRtcpWire(
@@ -3093,10 +3079,7 @@ export class PlanetTransport implements CallTransport {
 			// send() path: the timer owns the cadence; only fill in if
 			// the timer has not fired within one interval (throttled
 			// timers, suspended process).
-			const intervalMs = Math.max(
-				10,
-				Math.floor(this.#opts.groupRtcpFeedbackIntervalMs ?? 200),
-			);
+			const intervalMs = Math.max(10, Math.floor(this.#opts.groupRtcpFeedbackIntervalMs ?? 200));
 			if (Date.now() - this.#groupRtcpLastSentAt < intervalMs) return;
 			if (this.#groupRtcpTimer === undefined) this.#startGroupRtcpFeedback();
 			if (Date.now() - this.#groupRtcpLastSentAt < intervalMs) return;
@@ -3154,7 +3137,8 @@ export class PlanetTransport implements CallTransport {
 				// Unwrap one level in group mode when the payload parses
 				// as RTP with the same payload type.
 				if (
-					this.#groupJoined && parsed.payload.length > 12 &&
+					this.#groupJoined &&
+					parsed.payload.length > 12 &&
 					(parsed.payload[0] & 0xc0) === 0x80 &&
 					(parsed.payload[1] & 0x7f) === parsed.payloadType
 				) {

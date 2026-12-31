@@ -84,14 +84,8 @@ function groupAnswer(): Uint8Array {
 			field(
 				1,
 				concatBytes([
-					field(
-						1,
-						concatBytes([field(1, new TextEncoder().encode(name)), field(3, 1)]),
-					),
-					field(
-						2,
-						concatBytes([field(1, pt), field(11, rx), field(61, tx)]),
-					),
+					field(1, concatBytes([field(1, new TextEncoder().encode(name)), field(3, 1)])),
+					field(2, concatBytes([field(1, pt), field(11, rx), field(61, tx)])),
 				]),
 			),
 		),
@@ -106,11 +100,7 @@ function buildServerWire(
 	bootstrap: { label: number; seed: Uint8Array; pub: Uint8Array },
 ): Uint8Array {
 	const ct = aesCtrEncrypt(keys.encKey, buildPlanetCtrIv(keys.ctrBase, sequence), plaintext);
-	const prefix = concatBytes([
-		buildDirectionLabel(bootstrap.label),
-		bootstrap.seed,
-		bootstrap.pub,
-	]);
+	const prefix = concatBytes([buildDirectionLabel(bootstrap.label), bootstrap.seed, bootstrap.pub]);
 	const sec = new Uint8Array([
 		0,
 		0,
@@ -169,7 +159,13 @@ async function main(): Promise<void> {
 		wireSend(wire, endpoint) {
 			const atMs = Date.now() - started;
 			if (endpoint.bootstrap) {
-				captured.push({ atMs, kind: "participate", bytes: wire.length, wire, plain: endpoint.plaintext });
+				captured.push({
+					atMs,
+					kind: "participate",
+					bytes: wire.length,
+					wire,
+					plain: endpoint.plaintext,
+				});
 				const request = decodePlanetMsg(endpoint.plaintext);
 				const clientPub = wire.subarray(6 + 2 + 16, 6 + 2 + 16 + 33);
 				const label = ((wire[6] << 8) | wire[7]) & 0xffff;
@@ -189,11 +185,7 @@ async function main(): Promise<void> {
 					sendLabel: 2,
 					recvLabel: 2,
 				}).send;
-				const body = concatBytes([
-					field(1, 0),
-					field(6, groupAnswer()),
-					field(7, 88),
-				]);
+				const body = concatBytes([field(1, 0), field(6, groupAnswer()), field(7, 88)]);
 				const plain = packPlanetMsg(
 					{
 						userId: "u-server",
@@ -334,8 +326,7 @@ async function main(): Promise<void> {
 	const fmt12 = rtcp.filter((c) => (c.wire[0] & 0x1f) === 12);
 	const u32 = (b: Uint8Array, off: number) =>
 		((b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]) >>> 0;
-	const intervals = (list: Captured[]) =>
-		list.slice(1).map((c, i) => c.atMs - list[i].atMs);
+	const intervals = (list: Captured[]) => list.slice(1).map((c, i) => c.atMs - list[i].atMs);
 	const median = (xs: number[]) =>
 		xs.length ? [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] : NaN;
 	const probes = captured.filter((c) => c.kind === "probe");
@@ -428,10 +419,7 @@ async function main(): Promise<void> {
 			observed: quietExt.length
 				? `activity=0x${quietExt.at(-1)![3]?.toString(16)} level=${quietExt.at(-1)![4]}`
 				: "none",
-			pass:
-				quietExt.length > 0 &&
-				quietExt.at(-1)![3] <= 0x40 &&
-				quietExt.at(-1)![4] >= 100,
+			pass: quietExt.length > 0 && quietExt.at(-1)![3] <= 0x40 && quietExt.at(-1)![4] >= 100,
 		},
 		{
 			name: "participate display_name",

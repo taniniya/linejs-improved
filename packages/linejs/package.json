@@ -3,14 +3,14 @@
 	"version": "3.6.14",
 	"description": "LINE SelfBot library for Node.js (improved fork: working group-call audio sending, Opus AUDIO playback quality; based on evex-dev/linejs)",
 	"keywords": [
+		"group-call",
 		"line",
 		"linejs",
+		"opus",
+		"planet",
 		"selfbot",
 		"thrift",
-		"voip",
-		"group-call",
-		"opus",
-		"planet"
+		"voip"
 	],
 	"homepage": "https://linejs.evex.land",
 	"bugs": {

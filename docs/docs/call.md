@@ -801,12 +801,12 @@ Group sending was observed silent from `DESKTOPWIN` and
 the documented example conditions exactly before debugging anything
 else:
 
-| Setting | Use this |
-| --- | --- |
-| Device | `ANDROID` (primary token; the example defaults to `ANDROID` with a token, `ANDROIDSECONDARY` with QR) |
-| Media key mode | `audio-secret-sender` |
-| Payload | `packetizeNativeGroupOpusPairs()` over prefix-`00` 20 ms frames |
-| RTP timestamp step | `1920` with 40 ms pacing |
+| Setting            | Use this                                                                                              |
+| ------------------ | ----------------------------------------------------------------------------------------------------- |
+| Device             | `ANDROID` (primary token; the example defaults to `ANDROID` with a token, `ANDROIDSECONDARY` with QR) |
+| Media key mode     | `audio-secret-sender`                                                                                 |
+| Payload            | `packetizeNativeGroupOpusPairs()` over prefix-`00` 20 ms frames                                       |
+| RTP timestamp step | `1920` with 40 ms pacing                                                                              |
 
 `scripts/verify-group-call-shape.ts` generates the outbound packet
 sequence under these conditions against a synthetic relay (no network

@@ -177,9 +177,11 @@ export class E2EE {
 		const mid = this.client.profile?.mid;
 		if (!mid) throw new Error("E2EE key backup requires a logged-in profile mid");
 		const pin = options.pin ?? this.keyBackupConfig?.pin;
-		if (!pin) throw new Error("E2EE key backup requires the account's existing backup PIN/passcode");
+		if (!pin)
+			throw new Error("E2EE key backup requires the account's existing backup PIN/passcode");
 		const sgxPublicKeys = options.sgxPublicKeys ?? this.keyBackupConfig?.sgxPublicKeys;
-		if (!sgxPublicKeys?.length) throw new Error("E2EE key backup requires at least one trusted SGX public key");
+		if (!sgxPublicKeys?.length)
+			throw new Error("E2EE key backup requires at least one trusted SGX public key");
 		const registered = await this.client.talk.getE2EEPublicKeys();
 		if (!registered.length) throw new Error("No server-registered self E2EE keys were returned");
 		const entries: import("./key_backup.ts").BackupEntry[] = [];
@@ -188,21 +190,34 @@ export class E2EE {
 		let seed: Buffer | undefined;
 		try {
 			for (const row of registered) {
-				const raw = row as unknown as { keyId?: number; keyData?: string | Buffer; 2?: number; 4?: string | Buffer };
+				const raw = row as unknown as {
+					keyId?: number;
+					keyData?: string | Buffer;
+					2?: number;
+					4?: string | Buffer;
+				};
 				const keyId = raw.keyId ?? raw[2];
 				if (keyId === undefined) throw new Error("A server-registered E2EE key has no keyId");
-				if (keyIds.includes(keyId)) throw new Error(`Duplicate server-registered E2EE keyId ${keyId}`);
+				if (keyIds.includes(keyId))
+					throw new Error(`Duplicate server-registered E2EE keyId ${keyId}`);
 				keyIds.push(keyId);
 				const keyData = raw.keyData ?? raw[4];
-				if (keyData === undefined || keyData === null) throw new Error(`Server-registered E2EE key ${keyId} has no keyData`);
-				const registeredPublicKey = Buffer.isBuffer(keyData) ? Buffer.from(keyData) : Buffer.from(keyData, "binary");
-				if (registeredPublicKey.length !== 32) throw new Error(`Server-registered E2EE key ${keyId} keyData is not 32 bytes`);
+				if (keyData === undefined || keyData === null)
+					throw new Error(`Server-registered E2EE key ${keyId} has no keyData`);
+				const registeredPublicKey = Buffer.isBuffer(keyData)
+					? Buffer.from(keyData)
+					: Buffer.from(keyData, "binary");
+				if (registeredPublicKey.length !== 32)
+					throw new Error(`Server-registered E2EE key ${keyId} keyData is not 32 bytes`);
 				const stored = await this.getE2EESelfKeyDataByKeyId(keyId);
-				if (typeof stored?.privKey !== "string") throw new Error(`Private key for registered E2EE key ${keyId} is missing or invalid`);
+				if (typeof stored?.privKey !== "string")
+					throw new Error(`Private key for registered E2EE key ${keyId} is missing or invalid`);
 				const privateKey = Buffer.from(stored.privKey, "base64");
 				entries.push({ metadata: [1, keyId], value: privateKey });
-				if (privateKey.length !== 32) throw new Error(`Private key for registered E2EE key ${keyId} is not 32 bytes`);
-				if (!this.verifyE2EEKeyPair(privateKey, registeredPublicKey)) throw new Error(`Private key for registered E2EE key ${keyId} does not match the server`);
+				if (privateKey.length !== 32)
+					throw new Error(`Private key for registered E2EE key ${keyId} is not 32 bytes`);
+				if (!this.verifyE2EEKeyPair(privateKey, registeredPublicKey))
+					throw new Error(`Private key for registered E2EE key ${keyId} does not match the server`);
 			}
 			entries.push({ metadata: [2], value: pin });
 			const timestamp = options.timestamp ?? Date.now();
@@ -222,9 +237,19 @@ export class E2EE {
 				},
 			});
 			try {
-				await this.client.storage.set("e2eeKeyBackup:registration", JSON.stringify({ headerHash: blob.headerHash.toString("hex"), payloadHash: blob.payloadHash.toString("hex"), timestamp, keyIds }));
+				await this.client.storage.set(
+					"e2eeKeyBackup:registration",
+					JSON.stringify({
+						headerHash: blob.headerHash.toString("hex"),
+						payloadHash: blob.payloadHash.toString("hex"),
+						timestamp,
+						keyIds,
+					}),
+				);
 			} catch (error) {
-				this.e2eeLog("E2EE key backup uploaded, but registration metadata could not be stored", { failed: true });
+				this.e2eeLog("E2EE key backup uploaded, but registration metadata could not be stored", {
+					failed: true,
+				});
 			}
 			return { headerHash: blob.headerHash, payloadHash: blob.payloadHash, keyIds, timestamp };
 		} finally {
@@ -237,7 +262,13 @@ export class E2EE {
 	/** Returns backup presence and missing registered key IDs without exposing stored hashes. */
 	public async getE2EEKeyBackupStatus(): Promise<E2EEKeyBackupStatus> {
 		const info = await this.client.e2eeKeyBackup.getE2EEKeyBackupInfo();
-		return { missingKeyIds: info.missingKeyIds ?? [], hasHeaderHash: Boolean(info.blobHeaderHash), hasPayloadHash: Boolean(info.blobPayloadHash), startTimeMillis: info.startTimeMillis, endTimeMillis: info.endTimeMillis };
+		return {
+			missingKeyIds: info.missingKeyIds ?? [],
+			hasHeaderHash: Boolean(info.blobHeaderHash),
+			hasPayloadHash: Boolean(info.blobPayloadHash),
+			startTimeMillis: info.startTimeMillis,
+			endTimeMillis: info.endTimeMillis,
+		};
 	}
 	public verifyE2EEKeyPair(privKey: Buffer, registeredPubKey: Buffer): boolean {
 		const derivedPub = nacl.scalarMult.base(new Uint8Array(privKey));
@@ -540,9 +571,21 @@ export class E2EE {
 			try {
 				await this.registerE2EEKeyBackup();
 			} catch (error) {
-				const safe = error instanceof Error ? { name: error.name, message: error.message } : { name: "Error", message: String(error) };
+				const safe =
+					error instanceof Error
+						? { name: error.name, message: error.message }
+						: { name: "Error", message: String(error) };
 				this.e2eeLog("autoE2EEKeyBackupFailed", safe);
-				try { await this.keyBackupConfig.onError?.(error); } catch (callbackError) { this.e2eeLog("autoE2EEKeyBackupOnErrorFailed", callbackError instanceof Error ? { name: callbackError.name, message: callbackError.message } : { name: "Error", message: String(callbackError) }); }
+				try {
+					await this.keyBackupConfig.onError?.(error);
+				} catch (callbackError) {
+					this.e2eeLog(
+						"autoE2EEKeyBackupOnErrorFailed",
+						callbackError instanceof Error
+							? { name: callbackError.name, message: callbackError.message }
+							: { name: "Error", message: String(callbackError) },
+					);
+				}
 			}
 		}
 		return result;

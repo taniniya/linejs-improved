@@ -519,7 +519,7 @@ test("group RTCP feedback can be disabled back to the legacy single packet", asy
 		const rtcp = relay.media.filter((wire) => (wire[1] & 0x7f) === 77);
 		assert.deepEqual(rtcp.length, 1);
 		assert.deepEqual(rtcp[0].length, 48);
-		assert.deepEqual((rtcp[0][0] & 0x1f), 11);
+		assert.deepEqual(rtcp[0][0] & 0x1f, 11);
 	} finally {
 		await transport.close();
 	}
@@ -583,14 +583,8 @@ test("group ALI extension follows measured level and marker restarts", async () 
 });
 
 test("group ALI extension builder maps levels and payload-size fallback", () => {
-	assert.deepEqual(
-		buildGroupAudioRtpExtension({ audioLevelDb: -10 }).extension[3],
-		0x68,
-	);
-	assert.deepEqual(
-		buildGroupAudioRtpExtension({ audioActive: false }).extension[4],
-		127,
-	);
+	assert.deepEqual(buildGroupAudioRtpExtension({ audioLevelDb: -10 }).extension[3], 0x68);
+	assert.deepEqual(buildGroupAudioRtpExtension({ audioActive: false }).extension[4], 127);
 	const loud = buildGroupAudioRtpExtension({ payloadBytes: 180 });
 	assert.deepEqual(loud.extension[3], 0x68);
 	const quiet = buildGroupAudioRtpExtension({ payloadBytes: 33 });
@@ -607,8 +601,7 @@ test("group participate carries ue_extra_info display_name", async () => {
 		await relay.transport.connect({ route: relay.route });
 		await relay.transport.joinGroupDetailed({ roomId: "c-room" });
 		assert.deepEqual(relay.participateBodies.length, 1);
-		const ue = decodeFields(relay.participateBodies[0]).find((f) => f.tag === 53)
-			?.value;
+		const ue = decodeFields(relay.participateBodies[0]).find((f) => f.tag === 53)?.value;
 		assert.isOk(ue instanceof Uint8Array);
 		assert.deepEqual(decodePlanetUeExtraInfo(ue).ueType, 1);
 		assert.deepEqual(decodePlanetUeExtraInfo(ue).displayName, "Verify Bot");

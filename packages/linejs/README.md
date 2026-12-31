@@ -24,12 +24,12 @@ upstream の条件（`packetizeNativeGroupOpusPairs()` による EAS2 化など�
 公式アプリ側で無音になるケースがありました。公式アプリの送信パケット形状と
 突き合わせて、以下をネイティブ形状に寄せました。
 
-| 修正 | 内容 |
-| --- | --- |
-| RTCP feedback の周期化 + sender SSRC 是正 | グループ通話で RTCP feedback（FMT11 / FMT12）を 200ms 周期で送り、sender SSRC を xsrc（送信ストリーム側）に是正 |
-| ALI の動的化 | RTP 拡張 ALI（audio level indication）を固定値ではなく実測の音声レベルに追従 |
-| participate に `display_name` 追加 | グループ参加（participate）の `ue_extra_info` に `display_name` を含める（`PlanetTransport` の `displayName` オプション） |
-| probe 削除 + SC keepalive | グループ通話では pinhole probe を送らず、SC keepalive を 10 秒間隔で送る |
+| 修正                                      | 内容                                                                                                                      |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| RTCP feedback の周期化 + sender SSRC 是正 | グループ通話で RTCP feedback（FMT11 / FMT12）を 200ms 周期で送り、sender SSRC を xsrc（送信ストリーム側）に是正           |
+| ALI の動的化                              | RTP 拡張 ALI（audio level indication）を固定値ではなく実測の音声レベルに追従                                              |
+| participate に `display_name` 追加        | グループ参加（participate）の `ue_extra_info` に `display_name` を含める（`PlanetTransport` の `displayName` オプション） |
+| probe 削除 + SC keepalive                 | グループ通話では pinhole probe を送らず、SC keepalive を 10 秒間隔で送る                                                  |
 
 あわせて、送信パケット列を合成リレーに対して生成しネイティブ形状と比較する
 検証スクリプト `scripts/verify-group-call-shape.ts` を追加しています
@@ -127,15 +127,15 @@ VOICEVOXの声をグループ通話で読み上げる試験用Botが `example/vo
 条件を外すと「接続はできるのに相手に無音」になりやすいので、まずこの表どおりに
 してください。
 
-| 項目 | 1:1 通話 | グループ通話 |
-| --- | --- | --- |
-| デバイス | `ANDROID`（プライマリ）推奨 | `ANDROID`（プライマリ）推奨。検証時は `DESKTOPWIN` セッションでも送信成立を確認 |
-| `mediaKeyMode` | `"audio-reverse-stage"` | `"audio-secret-sender"` |
-| ペイロード | Opus フレームに prefix `00` を付ける | `packetizeNativeGroupOpusPairs()` で EAS2 化（prefix `00` 付き 20ms フレームを入力） |
-| フレーム | 48kHz / mono / 20ms | 48kHz / mono / 20ms × 2 を 40ms パケット化 |
-| RTP timestamp step | `960`（20ms ペーシング） | `1920`（40ms ペーシング） |
-| Opus application | 音楽・トーン再生は `"audio"` | 音楽・トーン再生は `"audio"` |
-| `displayName` | — | `PlanetTransport` に自分の表示名を渡す（participate に載ります） |
+| 項目               | 1:1 通話                             | グループ通話                                                                         |
+| ------------------ | ------------------------------------ | ------------------------------------------------------------------------------------ |
+| デバイス           | `ANDROID`（プライマリ）推奨          | `ANDROID`（プライマリ）推奨。検証時は `DESKTOPWIN` セッションでも送信成立を確認      |
+| `mediaKeyMode`     | `"audio-reverse-stage"`              | `"audio-secret-sender"`                                                              |
+| ペイロード         | Opus フレームに prefix `00` を付ける | `packetizeNativeGroupOpusPairs()` で EAS2 化（prefix `00` 付き 20ms フレームを入力） |
+| フレーム           | 48kHz / mono / 20ms                  | 48kHz / mono / 20ms × 2 を 40ms パケット化                                           |
+| RTP timestamp step | `960`（20ms ペーシング）             | `1920`（40ms ペーシング）                                                            |
+| Opus application   | 音楽・トーン再生は `"audio"`         | 音楽・トーン再生は `"audio"`                                                         |
+| `displayName`      | —                                    | `PlanetTransport` に自分の表示名を渡す（participate に載ります）                     |
 
 ### グループ通話に参加して音声を送る最小例
 
@@ -145,10 +145,7 @@ VOICEVOXの声をグループ通話で読み上げる試験用Botが `example/vo
 
 ```ts
 import { loginWithAuthToken } from "@evex-dev/linejs";
-import {
-	packetizeNativeGroupOpusPairs,
-	PlanetTransport,
-} from "@evex-dev/linejs/call";
+import { packetizeNativeGroupOpusPairs, PlanetTransport } from "@evex-dev/linejs/call";
 
 const client = await loginWithAuthToken(process.env.LINE_AUTH_TOKEN!, {
 	device: "ANDROID",

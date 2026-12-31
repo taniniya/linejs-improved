@@ -351,10 +351,7 @@ test("packPlanetUeExtraInfo carries ue_type and display_name", () => {
 		deviceInfo: undefined,
 	});
 	// Legacy shape without a name is ue_type only.
-	assert.deepEqual(
-		[...packPlanetUeExtraInfo({ ueType: 1 })],
-		[0x08, 0x01],
-	);
+	assert.deepEqual([...packPlanetUeExtraInfo({ ueType: 1 })], [0x08, 0x01]);
 });
 
 test("decodeCcParticipateRsp and decodeCcRelReq parse group replies", () => {

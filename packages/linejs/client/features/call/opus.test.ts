@@ -245,7 +245,8 @@ test("opusCodecFactory: audio application preserves tone fidelity better than vo
 		dec.close?.();
 		let best = -Infinity;
 		for (let d = 0; d < 1500; d++) {
-			let se = 0, ss = 0;
+			let se = 0,
+				ss = 0;
 			for (let i = 4800; i < pcm.length - 4800; i++) {
 				const e = out[i + d] - pcm[i];
 				se += e * e;

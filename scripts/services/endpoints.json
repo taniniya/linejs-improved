@@ -64,7 +64,13 @@
 	},
 	"E2EEKeyBackupService": {
 		"endpoint": "/EKBS4",
-		"methods": ["getE2EEKeyBackupCertificates", "getE2EEKeyBackupInfo", "createE2EEKeyBackupEnforced", "restoreE2EEKeyBackup", "deleteE2EEKeyBackup"],
+		"methods": [
+			"getE2EEKeyBackupCertificates",
+			"getE2EEKeyBackupInfo",
+			"createE2EEKeyBackupEnforced",
+			"restoreE2EEKeyBackup",
+			"deleteE2EEKeyBackup"
+		],
 		"protocolType": 4
 	},
 	"LifetimeKeyBackupService": {
