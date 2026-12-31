@@ -8,7 +8,8 @@ import type {
 	MentionMeta,
 	StickerMetadata,
 } from "./internal-types.ts";
-import type { DecorationsData, MentionTarget, Mid } from "./types.ts";
+import type { DecorationsData, MentionInput, MentionTarget, Mid } from "./types.ts";
+import { resolveSendText } from "./utils.ts";
 import { InternalError } from "../../../base/core/mod.ts";
 
 export interface TalkMessageInit {
@@ -41,6 +42,10 @@ export class TalkMessage {
 					text?: string;
 					contentType?: ContentType;
 					contentMetadata?: Record<string, string>;
+					/** Mentions prepended to the text as `@label ` segments. */
+					mentions?: MentionInput[];
+					/** Full text decorations; replaces `text` when given. */
+					decorations?: DecorationsData[];
 			  },
 	): Promise<void> {
 		if (typeof input === "string") {
@@ -51,9 +56,8 @@ export class TalkMessage {
 
 		await this.#client.base.talk.sendMessage({
 			to: this.#chatMid,
-			text: input.text,
+			...resolveSendText(input),
 			contentType: input.contentType,
-			contentMetadata: input.contentMetadata,
 			relatedMessageId: this.raw.id,
 			e2ee: this.#e2ee(input.e2ee),
 		});
@@ -74,6 +78,10 @@ export class TalkMessage {
 					contentMetadata?: Record<string, string>;
 					relatedMessageId?: string;
 					location?: Location;
+					/** Mentions prepended to the text as `@label ` segments. */
+					mentions?: MentionInput[];
+					/** Full text decorations; replaces `text` when given. */
+					decorations?: DecorationsData[];
 			  },
 	): Promise<void> {
 		if (typeof input === "string") {
@@ -84,9 +92,8 @@ export class TalkMessage {
 
 		await this.#client.base.talk.sendMessage({
 			to: this.#chatMid,
-			text: input.text,
+			...resolveSendText(input),
 			contentType: input.contentType,
-			contentMetadata: input.contentMetadata,
 			relatedMessageId: input.relatedMessageId,
 			location: input.location,
 			e2ee: this.#e2ee(input.e2ee),
@@ -120,6 +127,13 @@ export class TalkMessage {
 			id: BigInt(this.raw.id),
 			reaction: type,
 		});
+	}
+
+	/**
+	 * Removes your reaction from the message (`UNDO` reaction type).
+	 */
+	async unreact(): Promise<void> {
+		await this.react("UNDO");
 	}
 
 	/**

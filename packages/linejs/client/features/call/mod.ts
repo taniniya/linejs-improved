@@ -77,6 +77,16 @@ export {
 	type TransportKeys,
 	unpackCassini,
 } from "./planet/mod.ts";
+export {
+	decodeGuessedPt127FecPayload,
+	type GroupNativeShapeFixes,
+	GuessedPt127FecDecoder,
+	GuessedPt127FecEncoder,
+	type GuessedPt127FecOptions,
+	type GuessedPt127FecScheme,
+	PT127_FEC_PAYLOAD_TYPE,
+	resolveGroupNativeShapeFixes,
+} from "./planet/mod.ts";
 export { opusCodecFactory } from "./opus.ts";
 export {
 	buildRtcpBye,

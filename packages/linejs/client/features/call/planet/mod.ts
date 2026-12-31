@@ -62,6 +62,7 @@ export {
 
 export {
 	AUDIO_SERVICE_KEY,
+	type GroupNativeShapeFixes,
 	type PlanetAnswerResult,
 	type PlanetEndReason,
 	type PlanetIncomingIdentity,
@@ -71,7 +72,26 @@ export {
 	type PlanetReceivedMedia,
 	PlanetTransport,
 	type PlanetTransportOpts,
+	resolveGroupNativeShapeFixes,
 } from "./transport.ts";
+
+// PT127 FEC companion stream. The payload format is guessed; the
+// native format is undetermined (see fec.ts).
+export {
+	decodeGuessedPt127FecPayload,
+	type DecodedGuessedPt127FecPayload,
+	encodeGuessedPt127FecPayload,
+	GuessedPt127FecDecoder,
+	GuessedPt127FecEncoder,
+	type GuessedPt127FecEmission,
+	type GuessedPt127FecOptions,
+	type GuessedPt127FecProtectedPacket,
+	type GuessedPt127FecRecoveredPacket,
+	type GuessedPt127FecScheme,
+	type GuessedPt127FecSsrcMode,
+	PT127_FEC_PAYLOAD_TYPE,
+	resolveGuessedPt127FecSsrc,
+} from "./fec.ts";
 
 // Ground-truth Cassini protobuf-c schema (reverse-engineered from the
 // .data.rel.ro descriptor objects in libandromeda).

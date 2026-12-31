@@ -1,5 +1,5 @@
 import type { EmojiMeta, MentionMeta } from "./internal-types.ts";
-import type { DecorationsData } from "./types.ts";
+import type { DecorationsData, MentionInput } from "./types.ts";
 
 /**
  * Build text decorations (emoji,mention)
@@ -17,16 +17,12 @@ export const buildTextDecorations = (
 	let text = "";
 	let hasMention = false;
 	let hasEmoji = false;
+	// These are JSON.parse'd below, so they must be valid JSON (the
+	// previous unquoted-key literals threw on first use).
 	const _contentMetadata = {
-		REPLACE: `{
-			sticon: {
-				resources: [],
-			},
-		}`,
+		REPLACE: JSON.stringify({ sticon: { resources: [] } }),
 		STICON_OWNERSHIP: `[]`,
-		MENTION: `{
-			MENTIONEES: [],
-		}`,
+		MENTION: JSON.stringify({ MENTIONEES: [] }),
 	};
 	decorationText.forEach((e) => {
 		if (e.emoji) {
@@ -99,4 +95,39 @@ export const buildTextDecorations = (
 		delete contentMetadata.MENTION;
 	}
 	return [text, contentMetadata];
+};
+
+/**
+ * Resolves the `mentions` / `decorations` send options into final text
+ * and content metadata. Mentions are prepended as `@label ` segments in
+ * order; `decorations`, when given, replaces `text` entirely (the
+ * segments carry their own text). Existing metadata keys are kept, with
+ * the generated MENTION / REPLACE entries winning.
+ */
+export const resolveSendText = (input: {
+	text?: string;
+	contentMetadata?: Record<string, string>;
+	mentions?: MentionInput[];
+	decorations?: DecorationsData[];
+}): { text?: string; contentMetadata?: Record<string, string> } => {
+	if (input.decorations?.length) {
+		const [text, metadata] = buildTextDecorations(input.decorations);
+		return {
+			text,
+			contentMetadata: { ...input.contentMetadata, ...metadata },
+		};
+	}
+	if (!input.mentions?.length) {
+		return { text: input.text, contentMetadata: input.contentMetadata };
+	}
+	const segments: DecorationsData[] = input.mentions.map((mention) => ({
+		text: `@${mention.label ?? (mention.all ? "All" : "unknown")} `,
+		mention: mention.all ? { all: true } : { mid: mention.mid },
+	}));
+	if (input.text) segments.push({ text: input.text });
+	const [text, metadata] = buildTextDecorations(segments);
+	return {
+		text,
+		contentMetadata: { ...input.contentMetadata, ...metadata },
+	};
 };

@@ -14,7 +14,8 @@ import type {
 	MentionMeta,
 	StickerMetadata,
 } from "./internal-types.ts";
-import type { DecorationsData, MentionTarget, Mid } from "./types.ts";
+import type { DecorationsData, MentionInput, MentionTarget, Mid } from "./types.ts";
+import { resolveSendText } from "./utils.ts";
 
 const hasContents = ["IMAGE", "VIDEO", "AUDIO", "FILE"];
 export interface SquareThreadMessageInit {
@@ -53,6 +54,8 @@ export class SquareMessage {
 					text?: string;
 					contentType?: ContentType;
 					contentMetadata?: Record<string, string>;
+					mentions?: MentionInput[];
+					decorations?: DecorationsData[];
 			  },
 	): Promise<void> {
 		if (typeof input === "string") {
@@ -61,8 +64,10 @@ export class SquareMessage {
 			});
 		}
 
+		const { mentions: _m, decorations: _d, ...rest } = input;
 		await this.#client.base.square.sendMessage({
-			...input,
+			...rest,
+			...resolveSendText(input),
 			relatedMessageId: this.raw.message.id,
 			squareChatMid: this.raw.message.to,
 		});
@@ -82,6 +87,8 @@ export class SquareMessage {
 					contentMetadata?: Record<string, string>;
 					relatedMessageId?: string;
 					location?: Location;
+					mentions?: MentionInput[];
+					decorations?: DecorationsData[];
 			  },
 	): Promise<void> {
 		if (typeof input === "string") {
@@ -90,8 +97,10 @@ export class SquareMessage {
 			});
 		}
 
+		const { mentions: _m, decorations: _d, ...rest } = input;
 		await this.#client.base.square.sendMessage({
-			...input,
+			...rest,
+			...resolveSendText(input),
 			squareChatMid: this.raw.message.to,
 		});
 	}
@@ -111,6 +120,13 @@ export class SquareMessage {
 				squareChatMid: this.to.id,
 			},
 		});
+	}
+
+	/**
+	 * Removes your reaction from the message (`UNDO` reaction type).
+	 */
+	async unreact(): Promise<void> {
+		await this.react("UNDO");
 	}
 
 	/**
@@ -453,6 +469,8 @@ export class SquareThreadMessage extends SquareMessage {
 		contentType?: ContentType;
 		contentMetadata?: Record<string, string>;
 		location?: Location;
+		mentions?: MentionInput[];
+		decorations?: DecorationsData[];
 	}): Promise<void> {
 		if (typeof input === "string") {
 			return this.reply({
@@ -494,7 +512,10 @@ export class SquareThreadMessage extends SquareMessage {
 		contentMetadata?: Record<string, string>;
 		relatedMessageId?: string;
 		location?: Location;
+		mentions?: MentionInput[];
+		decorations?: DecorationsData[];
 	}): Promise<void> {
+		const resolved = resolveSendText(input);
 		await this.#client.base.square.sendSquareThreadMessage({
 			request: {
 				reqSeq: await this.#client.base.getReqseq("sq"),
@@ -503,7 +524,8 @@ export class SquareThreadMessage extends SquareMessage {
 				threadMessage: {
 					message: {
 						to: this.raw.message.to,
-						text: input.text,
+						text: resolved.text,
+						contentMetadata: resolved.contentMetadata,
 						contentType: "NONE",
 						toType: "SQUARE_THREAD",
 						...(input.relatedMessageId

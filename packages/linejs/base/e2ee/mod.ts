@@ -10,9 +10,21 @@ import { ContentType } from "../thrift/readwrite/struct.ts";
 import CryptoJS from "crypto-js";
 import { gcmsiv } from "@noble/ciphers/aes.js";
 import type { LooseType } from "../types.ts";
-import { createV1KeyBackup } from "./key_backup.ts";
+import { createV1KeyBackup, deriveBackupFactorHash } from "./key_backup.ts";
+import { inspectBackupBlob, type BackupBlobInspection } from "./key_backup_blob.ts";
+import {
+	buildLifetimeBackupRequest,
+	restoreLifetimeKeyBackup as restoreLifetime,
+	restoreV1KeyBackup,
+	type RestoreKeyBackupOptions,
+	type RestoreKeyBackupResult,
+	type RestoreLifetimeOptions,
+	type RestoreLifetimeResult,
+} from "./key_backup_restore.ts";
 
 export * from "./key_backup.ts";
+export * from "./key_backup_blob.ts";
+export * from "./key_backup_restore.ts";
 
 /**
  * Opt-in E2EE backup setup. Registration overwrites the account's existing backup,
@@ -42,6 +54,29 @@ export interface E2EEKeyBackupStatus {
 	startTimeMillis: number | bigint;
 	endTimeMillis: number | bigint;
 }
+export type RestoreE2EEKeyBackupOptions = Omit<
+	RestoreKeyBackupOptions,
+	"mid" | "importKey" | "importMasterKey"
+>;
+export interface RestoreE2EEKeyBackupResult extends RestoreKeyBackupResult {
+	/** Imported keys whose derived public key matched the server registration. */
+	verifiedKeyIds: number[];
+	/** Imported keys the server could not confirm (not registered or fetch failed). */
+	unverifiedKeyIds: number[];
+}
+export interface CreateLifetimeKeyBackupOptions {
+	pin?: string;
+	password?: string;
+	sgxPublicKeys?: readonly (Buffer | Uint8Array | string | crypto.KeyObject)[];
+	masterKey?: { timestamp: number; key: Uint8Array };
+	/** InitialFullSync key content, when the caller holds one. */
+	ifsKey?: Uint8Array;
+	timestamp?: number;
+}
+export type RestoreLifetimeKeyBackupOptions = Omit<
+	RestoreLifetimeOptions,
+	"mid" | "importKey" | "importIfsKey"
+>;
 
 interface GroupKey {
 	privKey: string;
@@ -221,7 +256,8 @@ export class E2EE {
 			}
 			entries.push({ metadata: [2], value: pin });
 			const timestamp = options.timestamp ?? Date.now();
-			const masterKey = options.masterKey ?? this.keyBackupConfig?.masterKey;
+			const masterKey =
+				options.masterKey ?? this.keyBackupConfig?.masterKey ?? (await this.storedMasterKey());
 			if (masterKey) {
 				if (masterKey.key.length !== 16) throw new Error("E2EE backup master key must be 16 bytes");
 				masterKeyCopy = Buffer.from(masterKey.key);
@@ -269,6 +305,294 @@ export class E2EE {
 			startTimeMillis: info.startTimeMillis,
 			endTimeMillis: info.endTimeMillis,
 		};
+	}
+
+	/**
+	 * Describe a backup blob's encoding and fields without exposing values.
+	 * Use this to diagnose a real header/payload/recovery-key blob safely.
+	 */
+	public inspectE2EEKeyBackupBlob(input: Uint8Array | string): BackupBlobInspection {
+		return inspectBackupBlob(input);
+	}
+
+	/**
+	 * Certificate url-hash list from `/EKBS4`. The hash-to-certificate
+	 * mapping is not confirmed; restore needs trusted SGX keys supplied
+	 * explicitly or a `resolveCertificates` callback.
+	 */
+	public async getE2EEKeyBackupCertificates(): Promise<{ urlHashList: string[] }> {
+		const certs = await this.client.e2eeKeyBackup.getE2EEKeyBackupCertificates();
+		return { urlHashList: certs.urlHashList ?? [] };
+	}
+
+	private async storedMasterKey(): Promise<{ timestamp: number; key: Buffer } | undefined> {
+		try {
+			const raw = await this.client.storage.get("e2eeKeyBackup:masterKey");
+			if (typeof raw !== "string") return undefined;
+			const parsed = JSON.parse(raw) as { timestamp?: number; key?: string };
+			if (typeof parsed.timestamp !== "number" || typeof parsed.key !== "string") return undefined;
+			const key = Buffer.from(parsed.key, "base64");
+			return key.length === 16 ? { timestamp: parsed.timestamp, key } : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Restore the account's V1 key backup (key migration) and import the
+	 * recovered private keys into storage, verifying each against the
+	 * server-registered public key when available. Failures carry the
+	 * stage that failed; see `key_backup_restore.ts` for what is
+	 * confirmed vs inferred. Not yet verified on a real account.
+	 */
+	public async restoreE2EEKeyBackup(
+		options: RestoreE2EEKeyBackupOptions,
+	): Promise<RestoreE2EEKeyBackupResult> {
+		const mid = this.client.profile?.mid;
+		if (!mid) throw new Error("E2EE key backup restore requires a logged-in profile mid");
+		const registered = new Map<number, Buffer>();
+		try {
+			for (const row of await this.client.talk.getE2EEPublicKeys()) {
+				const raw = row as unknown as {
+					keyId?: number;
+					keyData?: string | Buffer;
+					2?: number;
+					4?: string | Buffer;
+				};
+				const keyId = raw.keyId ?? raw[2];
+				const keyData = raw.keyData ?? raw[4];
+				if (keyId !== undefined && keyData !== undefined && keyData !== null) {
+					registered.set(
+						keyId,
+						Buffer.isBuffer(keyData) ? Buffer.from(keyData) : Buffer.from(keyData, "binary"),
+					);
+				}
+			}
+		} catch (error) {
+			this.e2eeLog(
+				"restoreE2EEKeyBackupRegisteredKeysFailed",
+				error instanceof Error ? { name: error.name } : { name: "Error" },
+			);
+		}
+		const verifiedKeyIds: number[] = [];
+		const unverifiedKeyIds: number[] = [];
+		const result = await restoreV1KeyBackup(this.client.e2eeKeyBackup, {
+			...options,
+			mid,
+			importKey: async ({ keyId, privateKey }) => {
+				const publicKey = Buffer.from(nacl.scalarMult.base(new Uint8Array(privateKey)));
+				const expected = registered.get(keyId);
+				if (expected && !expected.equals(publicKey)) {
+					throw new Error(
+						`Restored private key ${keyId} does not match the server-registered public key; not imported`,
+					);
+				}
+				await this.saveE2EESelfKeyDataByKeyId(keyId, {
+					keyId,
+					privKey: privateKey.toString("base64"),
+					pubKey: publicKey.toString("base64"),
+				});
+				(expected ? verifiedKeyIds : unverifiedKeyIds).push(keyId);
+			},
+			importMasterKey: async ({ timestamp, key }) => {
+				await this.client.storage.set(
+					"e2eeKeyBackup:masterKey",
+					JSON.stringify({ timestamp: Number(timestamp), key: key.toString("base64") }),
+				);
+			},
+		});
+		const latest = result.importedKeyIds[result.importedKeyIds.length - 1];
+		if (latest !== undefined) {
+			const data = await this.getE2EESelfKeyDataByKeyId(latest);
+			if (data) await this.saveE2EESelfKeyData(data);
+		}
+		return { ...result, verifiedKeyIds, unverifiedKeyIds };
+	}
+
+	/** Delete the account's E2EE key backup and local registration metadata. */
+	public async deleteE2EEKeyBackup(): Promise<void> {
+		await this.client.e2eeKeyBackup.deleteE2EEKeyBackup({ request: {} });
+		try {
+			await this.client.storage.delete("e2eeKeyBackup:registration");
+		} catch (error) {
+			this.e2eeLog(
+				"deleteE2EEKeyBackupMetadataFailed",
+				error instanceof Error ? { name: error.name } : { name: "Error" },
+			);
+		}
+	}
+
+	/**
+	 * Create and upload a Lifetime key backup (`/LKBS4`) for every
+	 * server-registered self key. Factor type 1 is taken as the PIN and
+	 * type 2 as the password; that mapping is inferred. The master key
+	 * must be the account's existing one (option, config, or a previously
+	 * restored one); inventing one can desync the backup. Not yet
+	 * verified on a real account.
+	 */
+	public async createLifetimeKeyBackup(options: CreateLifetimeKeyBackupOptions = {}) {
+		const mid = this.client.profile?.mid;
+		if (!mid) throw new Error("Lifetime key backup requires a logged-in profile mid");
+		const sgxPublicKeys = options.sgxPublicKeys ?? this.keyBackupConfig?.sgxPublicKeys;
+		if (!sgxPublicKeys?.length)
+			throw new Error("Lifetime key backup requires at least one trusted SGX public key");
+		const masterKey =
+			options.masterKey ?? this.keyBackupConfig?.masterKey ?? (await this.storedMasterKey());
+		if (!masterKey)
+			throw new Error("Lifetime key backup requires the account's existing master key");
+		if (masterKey.key.length !== 16) throw new Error("Lifetime master key must be 16 bytes");
+		const pin = options.pin ?? this.keyBackupConfig?.pin;
+		const factors: { type: 1 | 2; hash16: Buffer }[] = [];
+		if (pin)
+			factors.push({ type: 1, hash16: await deriveBackupFactorHash(pin, mid, "ARGON2_PIN") });
+		if (options.password) {
+			factors.push({
+				type: 2,
+				hash16: await deriveBackupFactorHash(options.password, mid, "ARGON2_PASSWORD"),
+			});
+		}
+		if (!factors.length) throw new Error("Lifetime key backup requires a PIN or password factor");
+		const timestamp = options.timestamp ?? Date.now();
+		const contents: Parameters<typeof buildLifetimeBackupRequest>[0]["contents"][number][] = [];
+		const keyIds: number[] = [];
+		let seed: Buffer | undefined;
+		try {
+			for (const row of await this.client.talk.getE2EEPublicKeys()) {
+				const raw = row as unknown as {
+					keyId?: number;
+					keyData?: string | Buffer;
+					2?: number;
+					4?: string | Buffer;
+				};
+				const keyId = raw.keyId ?? raw[2];
+				if (keyId === undefined) throw new Error("A server-registered E2EE key has no keyId");
+				const keyData = raw.keyData ?? raw[4];
+				if (keyData === undefined || keyData === null)
+					throw new Error(`Server-registered E2EE key ${keyId} has no keyData`);
+				const publicKey = Buffer.isBuffer(keyData)
+					? Buffer.from(keyData)
+					: Buffer.from(keyData, "binary");
+				const stored = await this.getE2EESelfKeyDataByKeyId(keyId);
+				if (typeof stored?.privKey !== "string")
+					throw new Error(`Private key for registered E2EE key ${keyId} is missing or invalid`);
+				const privateKey = Buffer.from(stored.privKey, "base64");
+				if (!this.verifyE2EEKeyPair(privateKey, publicKey)) {
+					privateKey.fill(0);
+					throw new Error(`Private key for registered E2EE key ${keyId} does not match the server`);
+				}
+				keyIds.push(keyId);
+				contents.push({
+					keyId,
+					content: {
+						type: 1,
+						contentTimestamp: timestamp,
+						masterKeyTimestamp: masterKey.timestamp,
+						privateKey,
+						publicKey,
+					},
+				});
+			}
+			if (!contents.length) throw new Error("No server-registered self E2EE keys were returned");
+			if (options.ifsKey) {
+				contents.push({
+					content: {
+						type: 2,
+						contentTimestamp: timestamp,
+						masterKeyTimestamp: masterKey.timestamp,
+						ifsKey: options.ifsKey,
+					},
+				});
+			}
+			const request = buildLifetimeBackupRequest({
+				mid,
+				timestamp,
+				masterKeyTimestamp: masterKey.timestamp,
+				masterKey: masterKey.key,
+				factors,
+				sgxPublicKeys,
+				contents,
+			});
+			seed = request.seed;
+			await this.client.lifetimeKeyBackup.createLifetimeKeyBackup({
+				request: {
+					blobHeader: request.blobHeader as unknown as string,
+					payloadDataList: request.payloadDataList.map((item) => ({
+						metadata: item.metadata as never,
+						blobPayload: item.blobPayload as unknown as string,
+					})),
+				},
+			});
+			return { keyIds, timestamp, masterKeyTimestamp: masterKey.timestamp };
+		} finally {
+			seed?.fill(0);
+			for (const factor of factors) factor.hash16.fill(0);
+			for (const { content } of contents) {
+				if (content.type === 1) content.privateKey.fill(0);
+			}
+		}
+	}
+
+	/**
+	 * Restore a Lifetime backup. The transport (`sendClaim`) is injected
+	 * because the Lifetime restore endpoint/response shape is not
+	 * confirmed. Recovered keys are matched to server registrations by
+	 * public key; unmatched keys are stored under a fingerprint slot.
+	 */
+	public async restoreLifetimeKeyBackup(
+		options: RestoreLifetimeKeyBackupOptions,
+	): Promise<RestoreLifetimeResult & { matchedKeyIds: number[]; unmatchedKeys: number }> {
+		const mid = this.client.profile?.mid;
+		if (!mid) throw new Error("Lifetime key backup restore requires a logged-in profile mid");
+		const byPublicKey = new Map<string, number>();
+		try {
+			for (const row of await this.client.talk.getE2EEPublicKeys()) {
+				const raw = row as unknown as {
+					keyId?: number;
+					keyData?: string | Buffer;
+					2?: number;
+					4?: string | Buffer;
+				};
+				const keyId = raw.keyId ?? raw[2];
+				const keyData = raw.keyData ?? raw[4];
+				if (keyId !== undefined && keyData !== undefined && keyData !== null) {
+					const publicKey = Buffer.isBuffer(keyData)
+						? Buffer.from(keyData)
+						: Buffer.from(keyData, "binary");
+					byPublicKey.set(publicKey.toString("hex"), keyId);
+				}
+			}
+		} catch (error) {
+			this.e2eeLog(
+				"restoreLifetimeRegisteredKeysFailed",
+				error instanceof Error ? { name: error.name } : { name: "Error" },
+			);
+		}
+		const matchedKeyIds: number[] = [];
+		let unmatchedKeys = 0;
+		const result = await restoreLifetime({
+			...options,
+			mid,
+			importKey: async ({ privateKey, publicKey }) => {
+				const keyId = byPublicKey.get(publicKey.toString("hex"));
+				const value = {
+					...(keyId !== undefined ? { keyId } : {}),
+					privKey: privateKey.toString("base64"),
+					pubKey: publicKey.toString("base64"),
+				};
+				if (keyId !== undefined) {
+					await this.saveE2EESelfKeyDataByKeyId(keyId, value);
+					matchedKeyIds.push(keyId);
+				} else {
+					const slot = crypto.createHash("sha256").update(publicKey).digest("hex").slice(0, 16);
+					await this.client.storage.set(`e2eeKeys:unmatched:${slot}`, JSON.stringify(value));
+					unmatchedKeys++;
+				}
+			},
+			importIfsKey: async (ifsKey) => {
+				await this.client.storage.set("e2eeKeyBackup:ifsKey", ifsKey.toString("base64"));
+			},
+		});
+		return { ...result, matchedKeyIds, unmatchedKeys };
 	}
 	public verifyE2EEKeyPair(privKey: Buffer, registeredPubKey: Buffer): boolean {
 		const derivedPub = nacl.scalarMult.base(new Uint8Array(privKey));

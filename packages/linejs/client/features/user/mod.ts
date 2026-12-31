@@ -1,3 +1,4 @@
+export * from "./session.ts";
 import type * as line from "@evex-dev/linejs-types";
 import type { Client } from "../../mod.ts";
 import type {

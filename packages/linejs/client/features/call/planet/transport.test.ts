@@ -49,7 +49,9 @@ import {
 	buildGroupRtcpFmt12,
 	PlanetTransport,
 	type PlanetTransportOpts,
+	resolveGroupNativeShapeFixes,
 } from "./transport.ts";
+import { decodeGuessedPt127FecPayload, GuessedPt127FecDecoder } from "./fec.ts";
 import { packetizeNativeGroupOpusPairs } from "../audio.ts";
 import { createCallClient, parseIncomingCall } from "../mod.ts";
 import { parseIncomingAudioCall } from "../incoming.ts";
@@ -639,6 +641,170 @@ test("group pinhole probes can be re-enabled for the legacy join shape", async (
 	try {
 		await relay.transport.connect({ route: relay.route });
 		await relay.transport.joinGroupDetailed({ roomId: "c-room" });
+		assert.deepEqual(relay.controls.filter((c) => c === "probe").length, 17);
+	} finally {
+		await relay.transport.close();
+	}
+});
+
+test("group native-shape fixes default on and ablate individually", () => {
+	const all = {
+		rtcpFeedback: true,
+		audioLevelExtension: true,
+		participateDisplayName: true,
+		probeRemovalAndScKeepalive: true,
+	};
+	assert.deepEqual(resolveGroupNativeShapeFixes({ localMid: "u" }), all);
+	assert.deepEqual(
+		resolveGroupNativeShapeFixes({
+			localMid: "u",
+			groupNativeShapeFixes: { rtcpFeedback: false },
+		}),
+		{ ...all, rtcpFeedback: false },
+	);
+	// Legacy individual options still map onto the fixes.
+	assert.deepEqual(resolveGroupNativeShapeFixes({ localMid: "u", groupPinholeProbes: true }), {
+		...all,
+		probeRemovalAndScKeepalive: false,
+	});
+	// Unified entries win over legacy options.
+	assert.deepEqual(
+		resolveGroupNativeShapeFixes({
+			localMid: "u",
+			groupRtcpFeedback: false,
+			groupNativeShapeFixes: { rtcpFeedback: true },
+		}),
+		all,
+	);
+});
+
+test("group PT127 FEC companion rides alongside audio (guessed payload)", async () => {
+	const relay = groupRelay(
+		concatBytes([groupField(1, 0), groupField(6, groupAnswer()), groupField(7, 88)]),
+		false,
+		{ groupRtcpFeedback: false, pt127Fec: true },
+	);
+	const { transport } = relay;
+	try {
+		await transport.connect({ route: relay.route });
+		await transport.joinGroupDetailed({ roomId: "c-room" });
+		const [payload] = packetizeNativeGroupOpusPairs(
+			[new Uint8Array([0xf8, 1]), new Uint8Array([0xf8, 2])],
+			{ inputPrefixBytes: 0, frameActivity: [true, true] },
+		);
+		for (let i = 0; i < 4; i++) {
+			await transport.send(payload, { timestampStep: 1920 });
+		}
+		const audio = relay.media.filter((wire) => (wire[1] & 0x7f) === 96);
+		const fec = relay.media.filter((wire) => (wire[1] & 0x7f) === 127);
+		assert.deepEqual(audio.length, 4);
+		// XOR window of 2: companions start with the second packet.
+		assert.deepEqual(fec.length, 3);
+		const local = transport.localMediaOffer!;
+		const audioContext = await deriveSrtpContext(
+			derivePlanetMediaStreamKeying(local.material.mediaSecret, "AUDIO"),
+		);
+		const audioPackets = [];
+		for (const wire of audio) {
+			audioPackets.push(parseRtp(await srtpDecrypt(audioContext, wire)));
+		}
+		const decoder = new GuessedPt127FecDecoder();
+		for (const [i, wire] of fec.entries()) {
+			// Same SRTP context/key derivation as audio; SSRC is
+			// audio+1 by default (guessed relation).
+			const packet = parseRtp(await srtpDecrypt(audioContext, wire));
+			assert.deepEqual(packet.payloadType, 127);
+			assert.deepEqual(packet.ssrc, 2002);
+			const decoded = decodeGuessedPt127FecPayload(packet.payload);
+			assert.deepEqual(decoded?.scheme, "xor");
+			assert.deepEqual(decoded?.protectedCount, 2);
+			assert.deepEqual(decoded?.baseSeq, audioPackets[i].seq);
+			assert.deepEqual(packet.timestamp, audioPackets[i + 1].timestamp);
+		}
+		// The companion actually recovers a dropped audio packet.
+		decoder.observeAudio(2001, {
+			seq: audioPackets[0].seq,
+			timestamp: audioPackets[0].timestamp,
+			payloadType: 96,
+			payload: audioPackets[0].payload,
+		});
+		const firstFec = parseRtp(await srtpDecrypt(audioContext, fec[0]));
+		const recovered = decoder.recover(2001, firstFec.payload);
+		assert.deepEqual(recovered.length, 1);
+		assert.deepEqual(recovered[0].seq, audioPackets[1].seq);
+		assert.deepEqual(recovered[0].payload, audioPackets[1].payload);
+	} finally {
+		await transport.close();
+	}
+});
+
+test("group PT127 FEC can be disabled and re-schemed", async () => {
+	const answerBody = concatBytes([
+		groupField(1, 0),
+		groupField(6, groupAnswer()),
+		groupField(7, 88),
+	]);
+	const [payload] = packetizeNativeGroupOpusPairs(
+		[new Uint8Array([0xf8, 1]), new Uint8Array([0xf8, 2])],
+		{ inputPrefixBytes: 0, frameActivity: [true, true] },
+	);
+	const disabled = groupRelay(answerBody, false, {
+		groupRtcpFeedback: false,
+		pt127Fec: false,
+	});
+	try {
+		await disabled.transport.connect({ route: disabled.route });
+		await disabled.transport.joinGroupDetailed({ roomId: "c-room" });
+		for (let i = 0; i < 3; i++) {
+			await disabled.transport.send(payload, { timestampStep: 1920 });
+		}
+		assert.deepEqual(disabled.media.filter((wire) => (wire[1] & 0x7f) === 127).length, 0);
+	} finally {
+		await disabled.transport.close();
+	}
+	const copy = groupRelay(answerBody, false, {
+		groupRtcpFeedback: false,
+		pt127Fec: { scheme: "redundant-copy", ssrcMode: "same-as-audio" },
+	});
+	try {
+		await copy.transport.connect({ route: copy.route });
+		await copy.transport.joinGroupDetailed({ roomId: "c-room" });
+		for (let i = 0; i < 3; i++) {
+			await copy.transport.send(payload, { timestampStep: 1920 });
+		}
+		const fec = copy.media.filter((wire) => (wire[1] & 0x7f) === 127);
+		assert.deepEqual(fec.length, 2);
+		const local = copy.transport.localMediaOffer!;
+		const audioContext = await deriveSrtpContext(
+			derivePlanetMediaStreamKeying(local.material.mediaSecret, "AUDIO"),
+		);
+		const packet = parseRtp(await srtpDecrypt(audioContext, fec[0]));
+		assert.deepEqual(packet.ssrc, 2001);
+		assert.deepEqual(decodeGuessedPt127FecPayload(packet.payload)?.scheme, "redundant-copy");
+	} finally {
+		await copy.transport.close();
+	}
+});
+
+test("ablating display_name and probe/keepalive fixes changes the join shape", async () => {
+	const relay = groupRelay(
+		concatBytes([groupField(1, 0), groupField(6, groupAnswer()), groupField(7, 88)]),
+		false,
+		{
+			displayName: "Verify Bot",
+			groupRtcpFeedback: false,
+			groupNativeShapeFixes: {
+				participateDisplayName: false,
+				probeRemovalAndScKeepalive: false,
+			},
+		},
+	);
+	try {
+		await relay.transport.connect({ route: relay.route });
+		await relay.transport.joinGroupDetailed({ roomId: "c-room" });
+		const ue = decodeFields(relay.participateBodies[0]).find((f) => f.tag === 53)?.value;
+		assert.isOk(ue instanceof Uint8Array);
+		assert.deepEqual(decodePlanetUeExtraInfo(ue).displayName, undefined);
 		assert.deepEqual(relay.controls.filter((c) => c === "probe").length, 17);
 	} finally {
 		await relay.transport.close();

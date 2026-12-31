@@ -3,7 +3,12 @@ import { chmod, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/
 import { dirname, join } from "node:path";
 import { CliError } from "./errors.ts";
 import { serialize } from "./output.ts";
-import { linejsHome } from "./paths.ts";
+import {
+	activeProfilePath,
+	linejsHome,
+	readActiveProfileName,
+	resolveProfileLocation,
+} from "./paths.ts";
 
 export type StorageValue = string | number | boolean | null | Record<string, unknown>;
 
@@ -23,6 +28,8 @@ export interface ProfileLogin {
 export interface ProfileFile {
 	version: number;
 	name: string;
+	/** Display label set with `line account rename --label`. */
+	label?: string;
 	createdAt: string;
 	updatedAt: string;
 	device: string;
@@ -40,6 +47,7 @@ export interface ProfileFile {
 
 export interface ProfileSummary {
 	name: string;
+	label?: string;
 	path: string;
 	device?: string;
 	appVersion?: string;
@@ -110,6 +118,7 @@ export class ProfileStore {
 				...raw,
 				version: typeof raw.version === "number" ? raw.version : PROFILE_VERSION,
 				name: typeof raw.name === "string" ? raw.name : (options.name ?? "default"),
+				label: typeof raw.label === "string" ? raw.label : undefined,
 				createdAt: typeof raw.createdAt === "string" ? raw.createdAt : now,
 				updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : now,
 				device: typeof raw.device === "string" ? raw.device : "ANDROIDSECONDARY",
@@ -172,6 +181,11 @@ export class ProfileStore {
 		}
 	}
 
+	setLabel(label: string | undefined): Promise<void> {
+		this.data.label = label?.trim() || undefined;
+		return this.save();
+	}
+
 	setAuthToken(token: string): Promise<void> {
 		this.data.authToken = token;
 		return this.save();
@@ -231,6 +245,7 @@ export class ProfileStore {
 	summary(): ProfileSummary {
 		return {
 			name: this.data.name,
+			label: this.data.label,
 			path: this.path,
 			device: this.data.device,
 			appVersion: this.data.appVersion,
@@ -287,4 +302,114 @@ export async function listProfiles(
 		}
 	}
 	return { home, profiles };
+}
+
+function namedProfilePath(
+	name: string,
+	env: NodeJS.ProcessEnv,
+): { home: string; path: string; name: string } {
+	const location = resolveProfileLocation(name, env);
+	if (location.explicitPath) {
+		throw new CliError("PROFILE_INVALID", `Account name must not be a path: ${name}`, {
+			details: { hint: "Use a plain name; it maps to ~/.linejs/<name>.json." },
+		});
+	}
+	return location;
+}
+
+/** Create an empty account profile (no login yet). Fails if it exists. */
+export async function createProfile(
+	name: string,
+	options: { label?: string; device?: string } = {},
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<ProfileSummary> {
+	const location = namedProfilePath(name, env);
+	try {
+		await ProfileStore.open(location.path, { name: location.name });
+		throw new CliError("PROFILE_EXISTS", `Account already exists: ${location.name}`, {
+			details: { path: location.path },
+		});
+	} catch (error) {
+		if (!(error instanceof CliError) || error.code !== "PROFILE_NOT_FOUND") throw error;
+	}
+	const store = await ProfileStore.open(location.path, { create: true, name: location.name });
+	if (options.label) store.data.label = options.label;
+	if (options.device) store.data.device = options.device;
+	await store.save();
+	await store.flush();
+	return store.summary();
+}
+
+/**
+ * Rename an account: moves ~/.linejs/<old>.json to <new>.json, keeping the
+ * token, storage, and label. Passing the same name only updates the label.
+ * The active selection follows the rename.
+ */
+export async function renameProfile(
+	oldName: string,
+	newName: string,
+	options: { label?: string } = {},
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<ProfileSummary> {
+	const from = namedProfilePath(oldName, env);
+	const to = namedProfilePath(newName, env);
+	const store = await ProfileStore.open(from.path, { name: from.name });
+	if (from.path !== to.path) {
+		try {
+			await ProfileStore.open(to.path, { name: to.name });
+			throw new CliError("PROFILE_EXISTS", `Account already exists: ${to.name}`, {
+				details: { path: to.path },
+			});
+		} catch (error) {
+			if (!(error instanceof CliError) || error.code !== "PROFILE_NOT_FOUND") throw error;
+		}
+		await store.flush();
+		await rename(from.path, to.path);
+	}
+	const moved = await ProfileStore.open(to.path, { name: to.name });
+	moved.data.name = to.name;
+	if (options.label !== undefined) moved.data.label = options.label.trim() || undefined;
+	await moved.save();
+	await moved.flush();
+	const selected = await readFile(activeProfilePath(from.home), "utf8")
+		.then((text) => text.trim())
+		.catch(() => undefined);
+	if (selected === from.name && from.name !== to.name) {
+		await setActiveProfile(to.name, env);
+	}
+	return moved.summary();
+}
+
+/** Delete an account profile file. Clears the active selection if needed. */
+export async function deleteProfile(
+	name: string,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<ProfileSummary> {
+	const location = namedProfilePath(name, env);
+	const store = await ProfileStore.open(location.path, { name: location.name });
+	const summary = store.summary();
+	await store.delete();
+	if (readActiveProfileName(location.home) === undefined) {
+		await rm(activeProfilePath(location.home), { force: true });
+	}
+	return summary;
+}
+
+/** Select the account used when neither --profile nor LINEJS_PROFILE is set. */
+export async function setActiveProfile(
+	name: string,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<ProfileSummary> {
+	const location = namedProfilePath(name, env);
+	const store = await ProfileStore.open(location.path, { name: location.name });
+	await mkdir(location.home, { recursive: true, mode: 0o700 });
+	await writeFile(activeProfilePath(location.home), `${location.name}\n`, {
+		encoding: "utf8",
+		mode: 0o600,
+	});
+	return store.summary();
+}
+
+export function getActiveProfileName(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	return readActiveProfileName(linejsHome(env));
 }

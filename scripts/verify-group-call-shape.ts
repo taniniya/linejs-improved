@@ -11,11 +11,14 @@
  * No network, account, route, or captured packet is used. The relay
  * answer and all identifiers below are synthetic.
  *
- * Usage: node --experimental-strip-types scripts/verify-group-call-shape.ts [--strict] [--seconds N]
+ * Usage: node --experimental-strip-types scripts/verify-group-call-shape.ts [--strict] [--seconds N] [--ablation]
  * (or run it with tsx). --strict exits non-zero when a checked shape
- * still differs from the native observation. PT127 FEC is reported
- * but never counted as a strict failure: its payload format is not
- * yet determined, so it is tracked as a known gap.
+ * still differs from the native observation. --ablation additionally
+ * runs each of the four native-shape fixes switched off in turn and
+ * lists how the shape changes, since the decisive fix is not yet
+ * isolated. PT127 FEC now has a companion stream, but its payload
+ * format is guessed (the native format is undetermined), so that
+ * check verifies presence/shape only and says so.
  */
 import {
 	aesCtrDecrypt,
@@ -40,7 +43,11 @@ import {
 	packPlanetMsg,
 	wrapCcMsg,
 } from "../packages/linejs/client/features/call/planet/schema.ts";
-import { PlanetTransport } from "../packages/linejs/client/features/call/planet/transport.ts";
+import {
+	type GroupNativeShapeFixes,
+	PlanetTransport,
+} from "../packages/linejs/client/features/call/planet/transport.ts";
+import { decodeGuessedPt127FecPayload } from "../packages/linejs/client/features/call/planet/fec.ts";
 import { packetizeNativeGroupOpusPairs } from "../packages/linejs/client/features/call/audio.ts";
 import { opusCodecFactory } from "../packages/linejs/client/features/call/opus.ts";
 import {
@@ -50,6 +57,7 @@ import {
 } from "../packages/linejs/client/features/call/srtp.ts";
 
 const strict = process.argv.includes("--strict");
+const ablation = process.argv.includes("--ablation");
 const secondsArg = process.argv.indexOf("--seconds");
 const SECONDS = secondsArg >= 0 ? Number(process.argv[secondsArg + 1]) : 6;
 const DISPLAY_NAME = "Verify Bot";
@@ -143,9 +151,20 @@ interface Captured {
 	plain?: Uint8Array;
 }
 
-async function main(): Promise<void> {
+interface Check {
+	name: string;
+	native: string;
+	observed: string;
+	pass: boolean;
+}
+
+async function runScenario(
+	seconds: number,
+	fixesOff: Partial<GroupNativeShapeFixes> = {},
+): Promise<Check[]> {
 	const peer = generateEphemeralKeypair();
 	const captured: Captured[] = [];
+	const debugEvents: Array<Record<string, unknown>> = [];
 	const started = Date.now();
 	let receiveKeys: TransportKeys | undefined;
 	const transport = new PlanetTransport({
@@ -153,9 +172,11 @@ async function main(): Promise<void> {
 		timeoutMs: 5000,
 		mediaKeyMode: "audio-secret-sender",
 		deviceInfo: "ANDROID\t26.6.2\tAndroid OS\t16",
-		// Passed unconditionally: transports without display_name
-		// support ignore it, which the comparison then reports.
-		...({ displayName: DISPLAY_NAME } as Record<string, unknown>),
+		displayName: DISPLAY_NAME,
+		groupNativeShapeFixes: fixesOff,
+		debug(event) {
+			debugEvents.push(event);
+		},
 		wireSend(wire, endpoint) {
 			const atMs = Date.now() - started;
 			if (endpoint.bootstrap) {
@@ -259,7 +280,7 @@ async function main(): Promise<void> {
 		signal: "music",
 		vbr: false,
 	});
-	const frameCount = Math.floor(SECONDS * 25) * 2;
+	const frameCount = Math.floor(seconds * 25) * 2;
 	const packets: Uint8Array[] = [];
 	const frameActivity: boolean[] = [];
 	const frameLevelsDb: number[] = [];
@@ -293,7 +314,7 @@ async function main(): Promise<void> {
 		const levelDb = Math.max(frameLevelsDb[i * 2], frameLevelsDb[i * 2 + 1]);
 		await transport.send(payload, {
 			timestampStep: 1920,
-			...({ audioLevelDb: levelDb } as Record<string, unknown>),
+			audioLevelDb: levelDb,
 		});
 		await new Promise((r) => setTimeout(r, 40));
 	}
@@ -313,7 +334,7 @@ async function main(): Promise<void> {
 		byPt.set(pt, [...(byPt.get(pt) ?? []), c]);
 	}
 	const audioWire = byPt.get(120) ?? [];
-	const audioRtp = [];
+	const audioRtp: Array<ReturnType<typeof parseRtp>> = [];
 	const audioExtensions: number[][] = [];
 	for (const c of audioWire) {
 		const rtp = await srtpDecrypt(audioContext, c.wire);
@@ -321,6 +342,15 @@ async function main(): Promise<void> {
 		// Extension profile 0x0240, 2 words: bytes 16..24.
 		audioExtensions.push([...rtp.subarray(16, 24)]);
 	}
+	const fecWire = byPt.get(127) ?? [];
+	let fecScheme: string | undefined;
+	let fecSsrc: number | undefined;
+	if (fecWire.length > 0) {
+		const fecRtp = parseRtp(await srtpDecrypt(audioContext, fecWire[0].wire));
+		fecSsrc = fecRtp.ssrc;
+		fecScheme = decodeGuessedPt127FecPayload(fecRtp.payload)?.scheme;
+	}
+	const keepaliveScheduled = debugEvents.find((e) => e.type === "keepalive_scheduled");
 	const rtcp = media.filter((c) => (c.wire[1] & 0x7f) === 77);
 	const fmt11 = rtcp.filter((c) => (c.wire[0] & 0x1f) === 11);
 	const fmt12 = rtcp.filter((c) => (c.wire[0] & 0x1f) === 12);
@@ -355,13 +385,6 @@ async function main(): Promise<void> {
 		(p, i) => i === 0 || p.timestamp - audioRtp[i - 1].timestamp === 1920,
 	);
 
-	interface Check {
-		name: string;
-		native: string;
-		observed: string;
-		pass: boolean;
-		knownGap?: boolean;
-	}
 	const checks: Check[] = [
 		{
 			name: "audio PT / SSRC (field61 tx)",
@@ -385,7 +408,7 @@ async function main(): Promise<void> {
 			name: "RTCP FMT11 period",
 			native: "200ms periodic",
 			observed: `count=${fmt11.length} medianInterval=${median(intervals(fmt11))}ms`,
-			pass: fmt11.length >= SECONDS * 4 && Math.abs(median(intervals(fmt11)) - 200) <= 60,
+			pass: fmt11.length >= seconds * 4 && Math.abs(median(intervals(fmt11)) - 200) <= 60,
 		},
 		{
 			name: "RTCP sender SSRC = xsrc",
@@ -436,10 +459,11 @@ async function main(): Promise<void> {
 		{
 			name: "SC keepalive",
 			native: "~135B every 10s (initial + periodic)",
-			observed: `count=${keepalives.length} bytes=${keepalives.map((c) => c.bytes).join(",")}`,
-			// A 6s run cannot observe the 10s repeat; the initial SC
-			// must exist and the periodic timer is unit-tested.
-			pass: keepalives.length >= 1,
+			observed: `count=${keepalives.length} bytes=${keepalives.map((c) => c.bytes).join(",")} scheduledIntervalMs=${keepaliveScheduled?.intervalMs ?? "none"}`,
+			// A short run cannot observe the 10s repeat; the initial SC
+			// must exist and the scheduled interval must be the native
+			// 10s (the periodic timer itself is unit-tested).
+			pass: keepalives.length >= 1 && keepaliveScheduled?.intervalMs === 10_000,
 		},
 		{
 			name: "marker packets",
@@ -448,26 +472,99 @@ async function main(): Promise<void> {
 			pass: markers >= 1,
 		},
 		{
-			name: "PT127 FEC companion",
+			// Presence/shape only: the payload format is guessed, the
+			// native format is undetermined (SRTP ciphertext only).
+			name: "PT127 FEC companion (guessed payload)",
 			native: "259pkt alongside PT120",
-			observed: `count=${(byPt.get(127) ?? []).length}`,
-			pass: (byPt.get(127) ?? []).length > 0,
-			knownGap: true,
+			observed: `count=${fecWire.length} ssrc=${fecSsrc} scheme=${fecScheme} (guessed format, native payload undetermined)`,
+			pass: fecWire.length > 0 && fecScheme !== undefined,
 		},
 	];
 
+	return checks;
+}
+
+function printChecks(checks: Check[], seconds: number): number {
 	console.log(
-		`group-call shape verification (example conditions, ${SECONDS}s synthetic, no network)`,
+		`group-call shape verification (example conditions, ${seconds}s synthetic, no network)`,
 	);
 	for (const c of checks) {
-		const mark = c.pass ? "PASS" : c.knownGap ? "GAP " : "DIFF";
-		console.log(`${mark} ${c.name}: native=${c.native} observed=${c.observed}`);
+		console.log(`${c.pass ? "PASS" : "DIFF"} ${c.name}: native=${c.native} observed=${c.observed}`);
 	}
-	const diffs = checks.filter((c) => !c.pass && !c.knownGap);
+	const diffs = checks.filter((c) => !c.pass);
 	console.log(
-		`result: ${checks.length - diffs.length - checks.filter((c) => c.knownGap && !c.pass).length}/${checks.length} match, ${diffs.length} diff, ${checks.filter((c) => c.knownGap && !c.pass).length} known gap`,
+		`result: ${checks.length - diffs.length}/${checks.length} match, ${diffs.length} diff`,
 	);
-	if (strict && diffs.length > 0) process.exitCode = 1;
+	return diffs.length;
+}
+
+const FIX_CHECKS: Array<{
+	key: keyof GroupNativeShapeFixes;
+	label: string;
+	checks: string[];
+}> = [
+	{
+		key: "rtcpFeedback",
+		label: "RTCP feedback period + sender SSRC",
+		checks: [
+			"RTCP FMT11 period",
+			"RTCP sender SSRC = xsrc",
+			"RTCP FMT11 length",
+			"RTCP FMT12 period",
+		],
+	},
+	{
+		key: "audioLevelExtension",
+		label: "dynamic ALI extension",
+		checks: ["ALI extension loud", "ALI extension quiet", "marker packets"],
+	},
+	{
+		key: "participateDisplayName",
+		label: "participate display_name",
+		checks: ["participate display_name"],
+	},
+	{
+		key: "probeRemovalAndScKeepalive",
+		label: "probe removal + SC keepalive",
+		checks: ["pinhole probes", "SC keepalive"],
+	},
+];
+
+async function main(): Promise<void> {
+	const checks = await runScenario(SECONDS);
+	const diffs = printChecks(checks, SECONDS);
+	if (strict && diffs > 0) process.exitCode = 1;
+	if (!ablation) return;
+	// Each fix off in turn, against the all-on baseline above. The
+	// decisive fix is not isolated yet; this lists exactly which
+	// shape items each fix is responsible for.
+	const ablationSeconds = secondsArg >= 0 ? SECONDS : Math.min(SECONDS, 2);
+	const baseline = ablationSeconds === SECONDS ? checks : await runScenario(ablationSeconds);
+	console.log(`\nablation (${ablationSeconds}s per scenario, baseline = all four fixes on)`);
+	// Packet counts and byte lengths jitter between runs; compare
+	// shape, not exact counts.
+	const normalize = (observed: string | undefined) =>
+		(observed ?? "").replace(/count=\d+/g, "count=N").replace(/bytes=[\d,]+/g, "bytes=N");
+	for (const fix of FIX_CHECKS) {
+		const off = await runScenario(ablationSeconds, { [fix.key]: false });
+		console.log(`\nfix off: ${fix.label} (${fix.key})`);
+		for (const name of fix.checks) {
+			const base = baseline.find((c) => c.name === name);
+			const ablated = off.find((c) => c.name === name);
+			const changed = normalize(base?.observed) !== normalize(ablated?.observed);
+			console.log(
+				`  ${changed ? "CHANGED" : "same   "} ${name}: on=[${base?.observed}] off=[${ablated?.observed}]`,
+			);
+		}
+		const otherDiffs = off.filter(
+			(c) =>
+				!fix.checks.includes(c.name) &&
+				normalize(baseline.find((b) => b.name === c.name)?.observed) !== normalize(c.observed),
+		);
+		for (const c of otherDiffs) {
+			console.log(`  also changed: ${c.name}: off=[${c.observed}]`);
+		}
+	}
 }
 
 await main();

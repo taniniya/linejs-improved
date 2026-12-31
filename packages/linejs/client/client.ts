@@ -2,6 +2,12 @@ import type { BaseClient } from "../base/mod.ts";
 import { Square, SquareChat } from "./features/square/mod.ts";
 import { continueRequest } from "../base/mod.ts";
 import { Chat } from "./features/chat/mod.ts";
+import { classifyTalkEvent, type TalkEventName } from "./features/chat/events.ts";
+import type { ConnectionStateEvent } from "../base/polling/mod.ts";
+import { checkSession, type SessionCheckResult } from "./features/user/session.ts";
+export type { TalkEventName } from "./features/chat/events.ts";
+export type { ConnectionState, ConnectionStateEvent } from "../base/polling/mod.ts";
+export type { SessionCheckResult, SessionStatus } from "./features/user/session.ts";
 import { User } from "./features/user/mod.ts";
 import { type BirthdayBoardClient, createBirthdayBoardClient } from "./features/birthday_board.ts";
 export * as birthdayBoard from "./features/birthday_board.ts";
@@ -89,6 +95,24 @@ export type ClientEvents = {
 	"square:event": (event: LINETypes.SquareEvent) => void;
 	"call:incoming": (event: IncomingCallEvent) => void;
 	"call:cancel": (event: CancelCallEvent) => void;
+	/** A message was unsent/destroyed (DESTROY_MESSAGE and notified form). */
+	"message:delete": (event: LINETypes.Operation) => void;
+	/** A reaction was sent or removed (SEND_REACTION and notified form). */
+	"message:reaction": (event: LINETypes.Operation) => void;
+	/** A read receipt arrived (NOTIFIED_READ_MESSAGE / watermark). */
+	"message:read": (event: LINETypes.Operation) => void;
+	/** Someone was invited into a chat. */
+	"chat:invite": (event: LINETypes.Operation) => void;
+	/** A member joined a chat (join or accepted invitation). */
+	"chat:member-join": (event: LINETypes.Operation) => void;
+	/** A member left or was removed from a chat. */
+	"chat:member-leave": (event: LINETypes.Operation) => void;
+	/** Chat settings (name, icon, ...) changed. */
+	"chat:update": (event: LINETypes.Operation) => void;
+	/** Push connection state changed (connect/drop/reconnect/stop). */
+	connection: (event: ConnectionStateEvent) => void;
+	/** The auth token stopped working; re-login is required. */
+	"session:expired": (result: SessionCheckResult) => void;
 };
 
 function isApiNotCapable(e: unknown): boolean {
@@ -144,6 +168,11 @@ export class Client extends TypedEventEmitter<ClientEvents> {
 	 */
 	listen(opts: ListenOptions = { talk: true, square: true }): void {
 		const polling = this.base.createPolling();
+		if (typeof polling.onConnectionState === "function") {
+			polling.onConnectionState((event) => {
+				this.emit("connection", event);
+			});
+		}
 		const signal = opts.signal;
 		signal &&
 			signal.addEventListener("abort", () => {
@@ -172,6 +201,8 @@ export class Client extends TypedEventEmitter<ClientEvents> {
 				for await (const event of polling.listenTalkEvents()) {
 					try {
 						this.emit("event", event);
+						const classified = classifyTalkEvent(event);
+						if (classified) this.emit(classified, event);
 						if (event.type === "SEND_MESSAGE" || event.type === "RECEIVE_MESSAGE") {
 							this.emit(
 								"message",
@@ -226,6 +257,19 @@ export class Client extends TypedEventEmitter<ClientEvents> {
 				}
 			})().catch(reportListenFailure);
 		}
+	}
+
+	/**
+	 * Checks whether the auth token still works. With `autoRefresh`, an
+	 * expired token goes through the refresh-token flow first; a session
+	 * that stays expired is also reported through `session:expired`.
+	 */
+	async checkSession(options: { autoRefresh?: boolean } = {}): Promise<SessionCheckResult> {
+		const result = await checkSession(this, options);
+		if (result.status === "expired" || result.status === "no-token") {
+			this.emit("session:expired", result);
+		}
+		return result;
 	}
 
 	/** Gets auth token for LINE. */

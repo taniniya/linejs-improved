@@ -108,6 +108,14 @@ import {
 	srtpDecrypt,
 	srtpEncrypt,
 } from "../srtp.ts";
+import {
+	GuessedPt127FecDecoder,
+	GuessedPt127FecEncoder,
+	type GuessedPt127FecOptions,
+	type GuessedPt127FecProtectedPacket,
+	PT127_FEC_PAYLOAD_TYPE,
+	resolveGuessedPt127FecSsrc,
+} from "./fec.ts";
 
 export type PlanetEndReason =
 	| { by: "local" }
@@ -173,6 +181,37 @@ export interface PlanetTransportOpts {
 	 * their probes either way.
 	 */
 	groupPinholeProbes?: boolean;
+	/**
+	 * Include displayName as ue_extra_info.display_name in the group
+	 * participate request. Default true (native shape); false omits
+	 * it even when displayName is set.
+	 */
+	groupParticipateDisplayName?: boolean;
+	/**
+	 * Re-send the SC keepalive every ~10 s in group calls, as the
+	 * native client does. Default true; false falls back to the
+	 * participate response's alive interval only (legacy shape).
+	 * An explicit keepaliveIntervalMs always wins.
+	 */
+	groupScKeepalive?: boolean;
+	/**
+	 * The four native-shape group-call fixes as one switchboard, so
+	 * each can be ablated individually (the decisive fix is not yet
+	 * isolated). All default to true (current behavior); entries
+	 * here win over the individual legacy options above.
+	 */
+	groupNativeShapeFixes?: Partial<GroupNativeShapeFixes>;
+	/**
+	 * PT127 FEC companion stream alongside group audio. Disabled by
+	 * default (opt-in): pass true to enable, or options to pick the
+	 * guessed payload scheme ("xor" default, "redundant-copy"),
+	 * SSRC relation, and sequence mode. The payload format is a
+	 * guess — the native format is undetermined (captures show only
+	 * SRTP ciphertext) — so peer acceptance is unverified. Inbound
+	 * PT127 packets matching the guessed format are used to recover
+	 * missing audio; anything else is dropped.
+	 */
+	pt127Fec?: boolean | GuessedPt127FecOptions;
 	rtpTimestampStep?: number;
 	preferIpv6?: boolean;
 	/** @deprecated Ignored: registration requires the final relay answer. */
@@ -190,6 +229,36 @@ export interface PlanetTransportOpts {
 		},
 	) => Promise<Uint8Array | void> | Uint8Array | void;
 	debug?: (event: Record<string, unknown>) => void;
+}
+
+/**
+ * The four native-shape group-call fixes, individually switchable
+ * for ablation. Group audio sending was verified with all four
+ * applied together; which one is decisive is not yet isolated.
+ */
+export interface GroupNativeShapeFixes {
+	/** Periodic RTCP FMT11/FMT12 feedback, sender SSRC = xsrc. */
+	rtcpFeedback: boolean;
+	/** Dynamic ALI RTP extension following the measured level. */
+	audioLevelExtension: boolean;
+	/** ue_extra_info.display_name in the participate request. */
+	participateDisplayName: boolean;
+	/** No pinhole probes in group join + SC keepalive every ~10 s. */
+	probeRemovalAndScKeepalive: boolean;
+}
+
+/** Resolve the four fixes from unified and legacy options. */
+export function resolveGroupNativeShapeFixes(opts: PlanetTransportOpts): GroupNativeShapeFixes {
+	const fixes = opts.groupNativeShapeFixes;
+	return {
+		rtcpFeedback: fixes?.rtcpFeedback ?? opts.groupRtcpFeedback ?? true,
+		audioLevelExtension: fixes?.audioLevelExtension ?? opts.groupAudioLevelExtension ?? true,
+		participateDisplayName:
+			fixes?.participateDisplayName ?? opts.groupParticipateDisplayName ?? true,
+		probeRemovalAndScKeepalive:
+			fixes?.probeRemovalAndScKeepalive ??
+			(opts.groupPinholeProbes === true || opts.groupScKeepalive === false ? false : true),
+	};
 }
 
 export type PlanetMediaKeyMode =
@@ -979,6 +1048,9 @@ export class PlanetTransport implements CallTransport {
 	#groupRtcpTimer?: ReturnType<typeof setInterval>;
 	#groupRtcpFmt12Timer?: ReturnType<typeof setInterval>;
 	#groupRtcpLastSentAt = 0;
+	#fecEncoder?: GuessedPt127FecEncoder;
+	#fecDecoder = new GuessedPt127FecDecoder();
+	#fecSeq = 0;
 	#remoteCcChanId = 0n;
 	#remoteMediaChanId = 0n;
 	#targetMid?: string;
@@ -1045,6 +1117,20 @@ export class PlanetTransport implements CallTransport {
 		}
 	}
 
+	#nativeShapeFixes(): GroupNativeShapeFixes {
+		return resolveGroupNativeShapeFixes(this.#opts);
+	}
+
+	/** Guessed PT127 FEC options, or undefined when disabled. */
+	#pt127FecOptions(): GuessedPt127FecOptions | undefined {
+		// Opt-in only: the payload format is guessed, so never enable
+		// it unless the caller explicitly asks.
+		if (this.#opts.pt127Fec === undefined || this.#opts.pt127Fec === false) {
+			return undefined;
+		}
+		return this.#opts.pt127Fec === true ? {} : this.#opts.pt127Fec;
+	}
+
 	get localMediaOffer(): PlanetLocalMediaOffer | undefined {
 		const local = this.#localMediaOffer;
 		if (!local) return undefined;
@@ -1098,6 +1184,9 @@ export class PlanetTransport implements CallTransport {
 		this.#groupRtcpSsrc = undefined;
 		this.#groupRtcpSent = false;
 		this.#groupRtcpLastSentAt = 0;
+		this.#fecEncoder = undefined;
+		this.#fecDecoder = new GuessedPt127FecDecoder();
+		this.#fecSeq = randomIntInclusive(0, 0xffff);
 		this.#clearGroupRtcpTimers();
 		this.#remoteCcChanId = 0n;
 		this.#remoteMediaChanId = 0n;
@@ -2042,7 +2131,9 @@ export class PlanetTransport implements CallTransport {
 			pdtpOndemandStreams: [concatBytes([packVarintField(1, 4), packVarintField(2, 2)])],
 			ueExtraInfo: packPlanetUeExtraInfo({
 				ueType: 1,
-				displayName: this.#opts.displayName,
+				displayName: this.#nativeShapeFixes().participateDisplayName
+					? this.#opts.displayName
+					: undefined,
 			}),
 			pathCheck: false,
 		};
@@ -2229,7 +2320,9 @@ export class PlanetTransport implements CallTransport {
 			oCapas: [],
 			features: [],
 		});
-		if (this.#opts.groupPinholeProbes) await this.#sendPinholeProbes();
+		const probesEnabled =
+			this.#opts.groupPinholeProbes ?? !this.#nativeShapeFixes().probeRemovalAndScKeepalive;
+		if (probesEnabled) await this.#sendPinholeProbes();
 		await this.#sendKeepalive();
 		this.#startKeepalive(participateRsp.aliveRptInterval, true);
 		if (mediaReady) this.#startGroupRtcpFeedback();
@@ -2414,10 +2507,9 @@ export class PlanetTransport implements CallTransport {
 			peerOffer.media.find((m) => m.name === "A" && m.enabled !== 0 && m.rtpId !== undefined) ??
 			peerOffer.media.find((m) => m.kind === 1 && m.enabled !== 0 && m.rtpId !== undefined);
 		if (this.#groupJoined) {
-			this.#groupRtcpSsrc =
-				this.#opts.groupRtcpFeedback === false
-					? GROUP_RTCP_LEGACY_SENDER_SSRC
-					: GROUP_RTCP_SENDER_SSRC;
+			this.#groupRtcpSsrc = !this.#nativeShapeFixes().rtcpFeedback
+				? GROUP_RTCP_LEGACY_SENDER_SSRC
+				: GROUP_RTCP_SENDER_SSRC;
 		}
 		// Field 11 is the local answer's send stream, not the peer's field 61.
 		const incomingSsrc = this.#incoming
@@ -2746,15 +2838,23 @@ export class PlanetTransport implements CallTransport {
 		const configured = this.#opts.keepaliveIntervalMs;
 		// Native group calls re-send the SC keepalive every ~10 s even
 		// when the participate response carries no alive interval.
+		// With that fix ablated off, only the alive interval applies.
+		const scKeepaliveNative =
+			this.#opts.groupScKeepalive ?? this.#nativeShapeFixes().probeRemovalAndScKeepalive;
 		const intervalMs =
 			configured ??
-			(group
+			(group && scKeepaliveNative
 				? aliveRptIntervalSec && aliveRptIntervalSec > 0
 					? Math.min(aliveRptIntervalSec * 1000, 10_000)
 					: 10_000
 				: aliveRptIntervalSec && aliveRptIntervalSec > 0
 					? aliveRptIntervalSec * 1000
 					: undefined);
+		this.#debug({
+			type: "keepalive_scheduled",
+			group,
+			intervalMs: intervalMs ?? null,
+		});
 		if (this.#closed || !intervalMs || intervalMs <= 0) return;
 		const delayMs = Math.max(10, Math.floor(intervalMs));
 		const tick = () => {
@@ -2890,18 +2990,97 @@ export class PlanetTransport implements CallTransport {
 				bodyLen: wire.length,
 				plaintext: opusPacket,
 			});
-			await this.#sendGroupDataRtpControl();
-			await this.#sendGroupRtcpFeedback();
-			return;
+		} else {
+			if (!this.#sock) throw new Error("PlanetTransport.send: socket closed");
+			await new Promise<void>((res, rj) =>
+				this.#sock!.send(Buffer.from(wire), this.#rtp!.port, this.#rtp!.host, (e) =>
+					e ? rj(e) : res(),
+				),
+			);
 		}
-		if (!this.#sock) throw new Error("PlanetTransport.send: socket closed");
-		await new Promise<void>((res, rj) =>
-			this.#sock!.send(Buffer.from(wire), this.#rtp!.port, this.#rtp!.host, (e) =>
-				e ? rj(e) : res(),
-			),
+		await this.#sendPt127FecCompanion(
+			{
+				seq,
+				timestamp,
+				marker,
+				payloadType: this.#rtp.payloadType,
+				payload: opusPacket,
+			},
+			extensionData,
 		);
 		await this.#sendGroupDataRtpControl();
 		await this.#sendGroupRtcpFeedback();
+	}
+
+	/**
+	 * PT127 FEC companion for group audio. The payload format is
+	 * guessed (see fec.ts); encryption reuses the audio SRTP
+	 * context, so it follows the same key derivation as PT120.
+	 * Failures here never break the audio path.
+	 */
+	async #sendPt127FecCompanion(
+		audioPacket: GuessedPt127FecProtectedPacket,
+		extensionData: Uint8Array | undefined,
+	): Promise<void> {
+		const fecOpts = this.#pt127FecOptions();
+		if (!this.#groupJoined || !fecOpts || !this.#srtpSend || !this.#rtp) {
+			return;
+		}
+		try {
+			this.#fecEncoder ??= new GuessedPt127FecEncoder(fecOpts);
+			for (const emission of this.#fecEncoder.push(audioPacket)) {
+				const ssrc = resolveGuessedPt127FecSsrc(this.#rtp.ssrc, fecOpts.ssrcMode);
+				const seq =
+					fecOpts.seqMode === "mirror-protected" ? emission.protectedSeq : this.#fecSeq++ & 0xffff;
+				const rtp = buildRtp({
+					payloadType: fecOpts.payloadType ?? PT127_FEC_PAYLOAD_TYPE,
+					marker: false,
+					seq,
+					timestamp: emission.protectedTimestamp,
+					ssrc,
+					payload: emission.payload,
+					extensionProfile: 0x0240,
+					extensionData,
+				});
+				const wire = await srtpEncrypt(this.#srtpSend, rtp);
+				this.#debug({
+					type: "pt127_fec_send",
+					guessedPayload: true,
+					scheme: emission.scheme,
+					bytes: wire.length,
+					payloadBytes: emission.payload.length,
+					payloadType: fecOpts.payloadType ?? PT127_FEC_PAYLOAD_TYPE,
+					ssrc,
+					seq,
+					protectedSeq: emission.protectedSeq,
+					protectedCount: emission.protectedCount,
+					port: this.#rtp.port,
+				});
+				if (this.#opts.wireSend) {
+					await this.#opts.wireSend(wire, {
+						host: this.#rtp.host,
+						port: this.#rtp.port,
+						bootstrap: false,
+						seq,
+						plainLen: emission.payload.length,
+						bodyLen: wire.length,
+						plaintext: emission.payload,
+					});
+				} else {
+					if (!this.#sock) return;
+					await new Promise<void>((res, rj) =>
+						this.#sock!.send(Buffer.from(wire), this.#rtp!.port, this.#rtp!.host, (e) =>
+							e ? rj(e) : res(),
+						),
+					);
+				}
+			}
+		} catch (e) {
+			this.#debug({
+				type: "pt127_fec_send_fail",
+				reason: e instanceof Error ? e.message : String(e),
+			});
+		}
 	}
 
 	#nextAudioRtpTimestamp(timestampStep: number): number {
@@ -2918,7 +3097,7 @@ export class PlanetTransport implements CallTransport {
 	): { extensionData: Uint8Array | undefined; marker: boolean } {
 		if (!this.#groupJoined) return { extensionData: undefined, marker: false };
 		const index = this.#groupAudioExtensionIndex++;
-		if (this.#opts.groupAudioLevelExtension === false) {
+		if (!this.#nativeShapeFixes().audioLevelExtension) {
 			const extension =
 				GROUP_AUDIO_RTP_EXTENSIONS[Math.min(index, GROUP_AUDIO_RTP_EXTENSIONS.length - 1)] ??
 				GROUP_AUDIO_RTP_EXTENSION;
@@ -2996,7 +3175,7 @@ export class PlanetTransport implements CallTransport {
 	}
 
 	#startGroupRtcpFeedback(): void {
-		if (this.#opts.groupRtcpFeedback === false || this.#closed) return;
+		if (!this.#nativeShapeFixes().rtcpFeedback || this.#closed) return;
 		this.#clearGroupRtcpTimers();
 		const intervalMs = Math.max(10, Math.floor(this.#opts.groupRtcpFeedbackIntervalMs ?? 200));
 		void this.#sendGroupRtcpFeedback(true).catch(() => {});
@@ -3070,7 +3249,7 @@ export class PlanetTransport implements CallTransport {
 		) {
 			return;
 		}
-		const native = this.#opts.groupRtcpFeedback !== false;
+		const native = this.#nativeShapeFixes().rtcpFeedback;
 		if (!native) {
 			// Legacy: one 48-byte packet after the initial audio burst.
 			if (this.#groupRtcpSent || this.#groupAudioExtensionIndex < 8) return;
@@ -3158,6 +3337,44 @@ export class PlanetTransport implements CallTransport {
 					mediaKeyMode: decrypted.mode,
 					mediaKeySwitched: decrypted.switched,
 				});
+				const fecOpts = this.#pt127FecOptions();
+				if (fecOpts && parsed.payloadType === (fecOpts.payloadType ?? PT127_FEC_PAYLOAD_TYPE)) {
+					// PT127 FEC companion: recover missing audio when the
+					// payload matches the guessed format; the native
+					// format is undetermined, so anything else is dropped
+					// without disturbing audio reception.
+					const recovered =
+						fecOpts.receiveRecovery === false
+							? []
+							: this.#fecDecoder.recover(parsed.ssrc, parsed.payload);
+					this.#debug({
+						type: "pt127_fec_recv",
+						bytes: wire.length,
+						ssrc: parsed.ssrc,
+						seq: parsed.seq,
+						recovered: recovered.length,
+					});
+					for (const packet of recovered) {
+						yield {
+							payload: packet.payload,
+							payloadType: packet.payloadType,
+							seq: packet.seq,
+							timestamp: packet.timestamp,
+							ssrc: parsed.ssrc,
+							marker: packet.marker,
+						};
+					}
+					continue;
+				}
+				if (fecOpts && fecOpts.receiveRecovery !== false) {
+					this.#fecDecoder.observeAudio(parsed.ssrc, {
+						seq: parsed.seq,
+						timestamp: parsed.timestamp,
+						marker: parsed.marker,
+						payloadType: parsed.payloadType,
+						payload: parsed.payload,
+					});
+				}
 				yield {
 					payload: parsed.payload,
 					payloadType: parsed.payloadType,

@@ -1,4 +1,5 @@
 import type { CommandSpec } from "./command.ts";
+import { accountCommands } from "./commands/accounts.ts";
 import { apiCommands } from "./commands/api.ts";
 import { authCommands } from "./commands/auth.ts";
 import { birthdayCommands } from "./commands/birthday.ts";
@@ -18,6 +19,7 @@ import { timelineCommands, noteCommands } from "./commands/timeline.ts";
 import { voomCommands } from "./commands/voom.ts";
 
 export const allCommands: readonly CommandSpec[] = [
+	...accountCommands,
 	...authCommands,
 	...profileCommands,
 	...contactsCommands,

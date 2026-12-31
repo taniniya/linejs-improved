@@ -31,3 +31,13 @@ export interface Mid {
 	id: string;
 	type: MIDType;
 }
+
+/**
+ * A mention to embed in an outgoing text message. `label` is the text
+ * shown after `@`; when omitted, `@All` is used for an all-mention and
+ * `@unknown` for a user mention (pass the display name as `label` for a
+ * readable message).
+ */
+export type MentionInput =
+	| { all: true; label?: string }
+	| { all?: false; mid: string; label?: string };

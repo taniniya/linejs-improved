@@ -16,11 +16,57 @@ function sleep(time: number) {
 	});
 }
 
+export type ConnectionState =
+	| "connecting"
+	| "connected"
+	| "disconnected"
+	| "reconnecting"
+	| "stopped";
+
+export interface ConnectionStateEvent {
+	state: ConnectionState;
+	/** Consecutive reconnect attempts since the last successful connect. */
+	attempt: number;
+	error?: unknown;
+}
+
 export class Polling {
 	sync: SyncData = { talk: { revision: 0, globalRev: 0, individualRev: 0 } };
 	client: BaseClient;
 	islisten: boolean = false;
 	listenTarget: number[] = [3, 8];
+	/** Last reported push connection state. */
+	connectionState: ConnectionState = "stopped";
+	#connectionListeners = new Set<(event: ConnectionStateEvent) => void>();
+	#reconnectAttempt = 0;
+
+	/**
+	 * Subscribes to push connection state changes (connect, drop,
+	 * reconnect, stop). Returns an unsubscribe function. Listener
+	 * exceptions are swallowed so they cannot break the reconnect loop.
+	 */
+	onConnectionState(listener: (event: ConnectionStateEvent) => void): () => void {
+		this.#connectionListeners.add(listener);
+		return () => {
+			this.#connectionListeners.delete(listener);
+		};
+	}
+
+	#emitConnectionState(state: ConnectionState, error?: unknown): void {
+		this.connectionState = state;
+		const event: ConnectionStateEvent = {
+			state,
+			attempt: this.#reconnectAttempt,
+			...(error !== undefined ? { error } : {}),
+		};
+		for (const listener of this.#connectionListeners) {
+			try {
+				listener(event);
+			} catch {
+				// A listener must not break the reconnect loop.
+			}
+		}
+	}
 
 	constructor(client: BaseClient) {
 		this.client = client;
@@ -152,6 +198,7 @@ export class Polling {
 	 */
 	stopLegyPusher(): void {
 		this.#pusherStopped = true;
+		this.#emitConnectionState("stopped");
 		this.client.push.closeAll();
 	}
 
@@ -164,10 +211,13 @@ export class Polling {
 		try {
 			while (this.client.authToken && !this.#pusherStopped) {
 				this.islisten = true;
+				this.#emitConnectionState(this.#reconnectAttempt > 0 ? "reconnecting" : "connecting");
 				try {
 					await this.client.push.initializeConn(1, this.listenTarget);
 				} catch (error) {
 					if (this.#pusherStopped) break;
+					this.#reconnectAttempt++;
+					this.#emitConnectionState("disconnected", error);
 					this.#reportFailure("LegyPusherError_cannot_init", error);
 					throw error;
 				}
@@ -175,11 +225,17 @@ export class Polling {
 					this.client.push.closeAll();
 					break;
 				}
+				this.#reconnectAttempt = 0;
+				this.#emitConnectionState("connected");
 				try {
 					cb && cb();
 					await this.client.push.InitAndRead(this.listenTarget);
 				} catch (error) {
-					if (!this.#pusherStopped) this.#reportFailure("LegyPusherError", error);
+					if (!this.#pusherStopped) {
+						this.#reconnectAttempt++;
+						this.#emitConnectionState("disconnected", error);
+						this.#reportFailure("LegyPusherError", error);
+					}
 				}
 				if (this.#pusherStopped) break;
 				await sleep(4000);

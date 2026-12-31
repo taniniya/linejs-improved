@@ -209,3 +209,43 @@ test("send answers an encrypted message encrypted unless told otherwise", async 
 		[true, false],
 	);
 });
+
+test("TalkMessage.unreact sends UNDO and send() embeds mentions", async () => {
+	const calls: { method: string; arg: unknown }[] = [];
+	const client = {
+		base: {
+			profile: { mid: "u-self" },
+			talk: {
+				react(arg: unknown) {
+					calls.push({ method: "react", arg });
+					return Promise.resolve();
+				},
+				sendMessage(arg: unknown) {
+					calls.push({ method: "sendMessage", arg });
+					return Promise.resolve({});
+				},
+			},
+		},
+	} as never as Client;
+	const m = new TalkMessage({
+		client,
+		raw: {
+			id: "42",
+			to: "c1",
+			from: "u-other",
+			toType: "GROUP",
+		} as never as Message,
+	});
+	await m.unreact();
+	assert.deepEqual(calls[0], {
+		method: "react",
+		arg: { id: 42n, reaction: "UNDO" },
+	});
+	await m.send({ text: "hi", mentions: [{ mid: "u2", label: "Bob" }] });
+	const sent = calls[1].arg as {
+		text: string;
+		contentMetadata: Record<string, string>;
+	};
+	assert.deepEqual(sent.text, "@Bob hi");
+	assert.ok(sent.contentMetadata.MENTION.includes("u2"));
+});

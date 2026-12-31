@@ -1,6 +1,8 @@
 import type { Client } from "../../mod.ts";
 import type * as line from "@evex-dev/linejs-types";
 import { TalkMessage } from "../message/talk.ts";
+import type { DecorationsData, MentionInput } from "../message/types.ts";
+import { resolveSendText } from "../message/utils.ts";
 import { createMessageFetcher, type MessageFetcher } from "./fetcher.ts";
 import type {
 	CompactMessageResponse,
@@ -49,17 +51,22 @@ export class Chat {
 					contentMetadata?: Record<string, string>;
 					location?: line.Location;
 					chunk?: string[];
+					/** Mentions prepended to the text as `@label ` segments. */
+					mentions?: MentionInput[];
+					/** Full text decorations; replaces `text` when given. */
+					decorations?: DecorationsData[];
 			  },
 	): Promise<TalkMessage> {
 		if (typeof input === "string") {
 			return this.sendMessage({ text: input });
 		}
+		const resolved = resolveSendText(input);
 		const sent = await this.#client.base.talk.sendMessage({
 			to: this.mid,
-			text: input.text,
+			text: resolved.text,
 			e2ee: input.e2ee !== false, // undefined -> true
 			chunks: input.chunk,
-			contentMetadata: input.contentMetadata,
+			contentMetadata: resolved.contentMetadata,
 			contentType: input.contentType,
 			relatedMessageId: input.relatedMessageId,
 			location: input.location,
@@ -111,10 +118,127 @@ export class Chat {
 	 * @description Update chat(group) name.
 	 */
 	public async updateName(name: string): Promise<line.Pb1_Zc> {
-		return await this.updateChat({
+		const res = await this.updateChat({
 			chat: { chatName: name },
 			updatedAttribute: "NAME",
 		});
+		this.name = name;
+		return res;
+	}
+
+	/**
+	 * @description Update chat(group) icon by picture path, as returned
+	 * by an OBS upload (e.g. `/chat/...`). Pass an empty string to clear.
+	 */
+	public async updatePicture(picturePath: string): Promise<line.Pb1_Zc> {
+		const res = await this.updateChat({
+			chat: { picturePath },
+			updatedAttribute: "PICTURE_STATUS",
+		});
+		this.raw.picturePath = picturePath;
+		return res;
+	}
+
+	/** @description Allow or prevent joining this chat by invite ticket/URL. */
+	public async setPreventedJoinByTicket(prevented: boolean): Promise<line.Pb1_Zc> {
+		return await this.updateChat({
+			chat: {
+				extra: {
+					...this.raw.extra,
+					groupExtra: {
+						...this.raw.extra?.groupExtra,
+						preventedJoinByTicket: prevented,
+					} as line.GroupExtra,
+				},
+			},
+			updatedAttribute: "PREVENTED_JOIN_BY_TICKET",
+		});
+	}
+
+	/** Member MIDs from the last fetched chat state. */
+	get memberMids(): string[] {
+		return Object.keys(this.raw.extra?.groupExtra?.memberMids ?? {});
+	}
+
+	/** Invitee MIDs (invited, not yet joined) from the last fetched state. */
+	get inviteeMids(): string[] {
+		return Object.keys(this.raw.extra?.groupExtra?.inviteeMids ?? {});
+	}
+
+	/**
+	 * @description Reissues the invite ticket and returns the invite URL
+	 * (`https://line.me/R/ti/g/<ticketId>`). Reissuing invalidates the
+	 * previous ticket.
+	 */
+	public async getInviteUrl(): Promise<string> {
+		const { ticketId } = await this.#client.base.talk.reissueChatTicket({
+			request: {
+				reqSeq: await this.#client.base.getReqseq(),
+				groupMid: this.mid,
+			},
+		});
+		return `https://line.me/R/ti/g/${ticketId}`;
+	}
+
+	/** @description Cancel pending invitations for the given users. */
+	public async cancelInvite(mids: string[]): Promise<line.Pb1_U1> {
+		return await this.#client.base.talk.cancelChatInvitation({
+			request: {
+				reqSeq: await this.#client.base.getReqseq(),
+				chatMid: this.mid,
+				targetUserMids: mids,
+			},
+		});
+	}
+
+	/** @description Accept an invitation to this chat. */
+	public async acceptInvitation(): Promise<line.Pb1_C13008h> {
+		return await this.#client.base.talk.acceptChatInvitation({
+			request: {
+				reqSeq: await this.#client.base.getReqseq(),
+				chatMid: this.mid,
+			},
+		});
+	}
+
+	/** @description Reject an invitation to this chat. */
+	public async rejectInvitation(): Promise<line.Pb1_C12946c7> {
+		return await this.#client.base.talk.rejectChatInvitation({
+			request: {
+				reqSeq: await this.#client.base.getReqseq(),
+				chatMid: this.mid,
+			},
+		});
+	}
+
+	/** Extracts the ticket id from an invite URL, or returns the input. */
+	static parseInviteTicket(ticketOrUrl: string): string {
+		const match = ticketOrUrl.match(/line\.me\/R\/ti\/g\/([^/?#\s]+)/);
+		return match ? match[1] : ticketOrUrl.trim();
+	}
+
+	/** @description Looks up the chat behind an invite ticket/URL. */
+	static async findByTicket(client: Client, ticketOrUrl: string): Promise<Chat> {
+		const { chat } = await client.base.talk.findChatByTicket({
+			request: { ticketId: Chat.parseInviteTicket(ticketOrUrl) },
+		});
+		return new Chat({ client, raw: chat });
+	}
+
+	/** @description Joins a chat by invite ticket/URL. */
+	static async joinByTicket(client: Client, ticketOrUrl: string): Promise<Chat> {
+		const ticketId = Chat.parseInviteTicket(ticketOrUrl);
+		const { chat } = await client.base.talk.findChatByTicket({
+			request: { ticketId },
+		});
+		await client.base.talk.acceptChatInvitationByTicket({
+			request: {
+				reqSeq: await client.base.getReqseq(),
+				chatMid: chat.chatMid,
+				ticketId,
+			},
+		});
+		return new Chat({ client, raw: chat });
 	}
 
 	/**
