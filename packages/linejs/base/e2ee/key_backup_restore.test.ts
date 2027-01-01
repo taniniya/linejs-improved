@@ -190,61 +190,65 @@ test("restoreV1KeyBackup imports keys through a mock SGX server", async () => {
 	}
 });
 
-test("restoreV1KeyBackup reports stages and only retries candidates when opted in", { timeout: 30000 }, async () => {
-	const mock = await mockRestoreService();
-	try {
-		const noBackup: KeyBackupRestoreService = {
-			...mock.service,
-			getE2EEKeyBackupInfo: async () => ({ missingKeyIds: [7] }),
-		};
-		await assertRejectsStage(
-			restoreV1KeyBackup(noBackup, {
-				mid: mock.mid,
-				pin: mock.pin,
-				sgxPublicKeys: [mock.sgxPublicKey],
-				importKey: async () => {},
-			}),
-			"info",
-		);
-		const noCerts = await assertRejectsStage(
-			restoreV1KeyBackup(mock.service, {
-				mid: mock.mid,
-				pin: mock.pin,
-				importKey: async () => {},
-			}),
-			"certificates",
-		);
-		assert.match(noCerts.message, /1 certificate url hash/);
-		const wrongPin = await assertRejectsStage(
-			restoreV1KeyBackup(mock.service, {
-				mid: mock.mid,
-				pin: "wrong-pin",
-				password: "wrong-password",
-				sgxPublicKeys: [mock.sgxPublicKey],
-				importKey: async () => {},
-			}),
-			"restore",
-		);
-		assert.equal(wrongPin.attempts.length, 1);
-		assert.equal(mock.calls(), 1);
-		const retried = await assertRejectsStage(
-			restoreV1KeyBackup(mock.service, {
-				mid: mock.mid,
-				pin: "wrong-pin",
-				password: "wrong-password",
-				sgxPublicKeys: [mock.sgxPublicKey],
-				allowMultipleRestoreAttempts: true,
-				importKey: async () => {},
-			}),
-			"restore",
-		);
-		assert.equal(retried.attempts.length, 4);
-		assert.equal(mock.calls(), 5);
-		assert.ok(!JSON.stringify(retried.attempts).includes("wrong-pin"));
-	} finally {
-		mock.dispose();
-	}
-});
+test(
+	"restoreV1KeyBackup reports stages and only retries candidates when opted in",
+	{ timeout: 30000 },
+	async () => {
+		const mock = await mockRestoreService();
+		try {
+			const noBackup: KeyBackupRestoreService = {
+				...mock.service,
+				getE2EEKeyBackupInfo: async () => ({ missingKeyIds: [7] }),
+			};
+			await assertRejectsStage(
+				restoreV1KeyBackup(noBackup, {
+					mid: mock.mid,
+					pin: mock.pin,
+					sgxPublicKeys: [mock.sgxPublicKey],
+					importKey: async () => {},
+				}),
+				"info",
+			);
+			const noCerts = await assertRejectsStage(
+				restoreV1KeyBackup(mock.service, {
+					mid: mock.mid,
+					pin: mock.pin,
+					importKey: async () => {},
+				}),
+				"certificates",
+			);
+			assert.match(noCerts.message, /1 certificate url hash/);
+			const wrongPin = await assertRejectsStage(
+				restoreV1KeyBackup(mock.service, {
+					mid: mock.mid,
+					pin: "wrong-pin",
+					password: "wrong-password",
+					sgxPublicKeys: [mock.sgxPublicKey],
+					importKey: async () => {},
+				}),
+				"restore",
+			);
+			assert.equal(wrongPin.attempts.length, 1);
+			assert.equal(mock.calls(), 1);
+			const retried = await assertRejectsStage(
+				restoreV1KeyBackup(mock.service, {
+					mid: mock.mid,
+					pin: "wrong-pin",
+					password: "wrong-password",
+					sgxPublicKeys: [mock.sgxPublicKey],
+					allowMultipleRestoreAttempts: true,
+					importKey: async () => {},
+				}),
+				"restore",
+			);
+			assert.equal(retried.attempts.length, 4);
+			assert.equal(mock.calls(), 5);
+			assert.ok(!JSON.stringify(retried.attempts).includes("wrong-pin"));
+		} finally {
+			mock.dispose();
+		}
+	},
+);
 
 test("Lifetime backup request builds and restores through a mock claim transport", async () => {
 	const sgx = crypto.createECDH("prime256v1");
